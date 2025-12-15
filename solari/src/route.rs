@@ -29,22 +29,28 @@ use crate::timetable::{Route, RouteStop, Stop, Time, Timetable, Trip};
 
 pub struct Router<'a, T: Timetable<'a>> {
     timetable: T,
-    transfer_graph: Arc<TransferGraph<FastGraphStatic<'a>, SphereIndexMmap<'a, usize>>>,
+    transfer_graph: Option<Arc<TransferGraph<FastGraphStatic<'a>, SphereIndexMmap<'a, usize>>>>,
 }
 
 impl<'a, T: Timetable<'a>> Router<'a, T> {
-    pub fn new(timetable: T, transfer_graph_path: PathBuf) -> Result<Router<'a, T>, anyhow::Error> {
-        info!("Opening transfer graph metadata db.");
-        let database = Arc::new(redb::Database::open(
-            transfer_graph_path.join("graph_metadata.db"),
-        )?);
-        info!("Opening transfer graph.");
-        let transfer_graph = Arc::new(
-            TransferGraph::<FastGraphStatic, SphereIndexMmap<usize>>::read_from_dir(
-                transfer_graph_path.clone(),
-                database,
-            )?,
-        );
+    pub fn new(
+        timetable: T,
+        transfer_graph_path: Option<PathBuf>,
+    ) -> Result<Router<'a, T>, anyhow::Error> {
+        let transfer_graph = if let Some(path) = transfer_graph_path {
+            info!("Opening transfer graph metadata db.");
+            let database = Arc::new(redb::Database::open(path.join("graph_metadata.db"))?);
+            info!("Opening transfer graph.");
+            Some(Arc::new(
+                TransferGraph::<FastGraphStatic, SphereIndexMmap<usize>>::read_from_dir(
+                    path.clone(),
+                    database,
+                )?,
+            ))
+        } else {
+            info!("No transfer graph path provided, using distance-based transfers");
+            None
+        };
         info!("Built router");
         Ok(Router {
             timetable,
@@ -89,18 +95,30 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
         max_distance_meters: Option<f64>,
         max_candidate_stops_each_side: Option<usize>,
         max_steps: Option<usize>,
-        max_step_delta: Option<usize>,
+        num_itineraries: Option<usize>,
+        use_valhalla: bool,
     ) -> SolariResponse {
         let start_stops = self.nearest_stops(
             start_location,
             max_candidate_stops_each_side,
             max_distance_meters,
         );
+        info!("ROUTING: Found {} start stops within search radius", start_stops.len());
+        for (idx, stop) in start_stops.iter().enumerate() {
+            info!("  Start stop {}: id={} at ({}, {})",
+                idx, stop.id(), stop.location().lat.deg(), stop.location().lng.deg());
+        }
+
         let target_stops = self.nearest_stops(
             target_location,
             max_candidate_stops_each_side,
             max_distance_meters,
         );
+        info!("ROUTING: Found {} target stops within search radius", target_stops.len());
+        for (idx, stop) in target_stops.iter().enumerate() {
+            info!("  Target stop {}: id={} at ({}, {})",
+                idx, stop.id(), stop.location().lat.deg(), stop.location().lng.deg());
+        }
 
         let target_costs: Vec<(usize, u32)> = target_stops
             .iter()
@@ -114,48 +132,93 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
             })
             .collect();
 
-        let mut context = RouterContext {
-            best_times_per_round: Vec::new(),
-            marked_stops: Vec::new(),
-            marked_routes: Vec::new(),
-            timetable: &self.timetable,
-            targets: target_costs.clone(),
-            max_steps,
-            max_step_delta,
-            step_log: vec![InternalStep {
-                previous_step: 0usize,
-                from: InternalStepLocation::Location(LatLng::from_degrees(0.0, 0.0)),
-                to: InternalStepLocation::Location(LatLng::from_degrees(0.0, 0.0)),
-                route: None,
-                round: 0,
-                departure: Time::epoch(),
-                arrival: Time::epoch(),
-                trip: None,
-            }],
-        };
-        context
-            .init(route_start_time, start_location, &start_stops)
-            .await;
-        context.route().await;
+        let max_itineraries = num_itineraries.unwrap_or(1);
+        let mut all_itineraries: Vec<SolariItinerary> = Vec::new();
+        let mut current_start_time = route_start_time;
 
-        let best_itineraries = self
-            .pick_best_itineraries(&context, &target_costs)
-            .iter()
-            .map(|itinerary| {
-                self.unwind_itinerary(
-                    &context,
-                    itinerary,
-                    route_start_time,
-                    &target_costs,
-                    start_location,
-                    target_location,
-                )
-            })
-            .collect();
+        // Run multiple RAPTOR searches to find different departure times
+        for iteration in 0..max_itineraries {
+            info!("ROUTING: Iteration {} starting at {:?}", iteration, current_start_time);
+
+            let mut context = RouterContext {
+                best_times_per_round: Vec::new(),
+                marked_stops: Vec::new(),
+                marked_routes: Vec::new(),
+                timetable: &self.timetable,
+                targets: target_costs.clone(),
+                max_steps,
+                max_step_delta: Some(2), // Allow some extra rounds for transfer options
+                step_log: vec![InternalStep {
+                    previous_step: 0usize,
+                    from: InternalStepLocation::Location(LatLng::from_degrees(0.0, 0.0)),
+                    to: InternalStepLocation::Location(LatLng::from_degrees(0.0, 0.0)),
+                    route: None,
+                    round: 0,
+                    departure: Time::epoch(),
+                    arrival: Time::epoch(),
+                    trip: None,
+                }],
+            };
+            context
+                .init(current_start_time, start_location, &start_stops)
+                .await;
+            context.route().await;
+
+            let best = self.pick_best_itineraries(&context, &target_costs);
+            if best.is_empty() {
+                info!("ROUTING: No more itineraries found at iteration {}", iteration);
+                break;
+            }
+
+            let itinerary = self.unwind_itinerary(
+                &context,
+                &best[0],
+                current_start_time,
+                &target_costs,
+                start_location,
+                target_location,
+                use_valhalla,
+            );
+
+            // Find the departure time of the first transit leg to offset next search
+            let first_transit_departure = itinerary.legs.iter().find_map(|leg| {
+                if let SolariLeg::Transit { start_time, .. } = leg {
+                    Some(*start_time)
+                } else {
+                    None
+                }
+            });
+
+            if let Some(dep_time) = first_transit_departure {
+                // Check if this is a duplicate (same departure time as previous)
+                let is_duplicate = all_itineraries.iter().any(|existing| {
+                    existing.legs.iter().any(|leg| {
+                        if let SolariLeg::Transit { start_time, .. } = leg {
+                            *start_time == dep_time
+                        } else {
+                            false
+                        }
+                    })
+                });
+
+                if !is_duplicate {
+                    all_itineraries.push(itinerary);
+                    // Start next search 1 second after this departure
+                    current_start_time = Time::from_epoch_seconds(dep_time.unix_timestamp() as u32 + 1);
+                } else {
+                    info!("ROUTING: Duplicate itinerary found, stopping search");
+                    break;
+                }
+            } else {
+                // No transit leg found, can't continue
+                all_itineraries.push(itinerary);
+                break;
+            }
+        }
 
         SolariResponse {
             status: ResponseStatus::Ok,
-            itineraries: best_itineraries,
+            itineraries: all_itineraries,
         }
     }
 
@@ -167,6 +230,7 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
         target_costs: &[(usize, u32)],
         start_location: LatLng,
         target_location: LatLng,
+        use_valhalla: bool,
     ) -> SolariItinerary {
         let mut steps = vec![];
         let mut step_cursor = itinerary.last_step;
@@ -261,8 +325,15 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
         } else {
             panic!("First step is not a Begin step.");
         };
-        let transfer_graph = self.transfer_graph.clone();
-        let mut search_context = TransferGraphSearcher::new(transfer_graph);
+        // Create search context only if we have a transfer graph and use_valhalla is enabled
+        let mut search_context = if use_valhalla {
+            self.transfer_graph
+                .as_ref()
+                .map(|tg| TransferGraphSearcher::new(tg.clone()))
+        } else {
+            None
+        };
+
         let legs = steps
             .iter()
             .rev()
@@ -299,19 +370,26 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
                         y: transfer.to_stop_latlng[0],
                         x: transfer.to_stop_latlng[1],
                     };
-                    let transfer_shape = match self.transfer_graph.transfer_path(
-                        &mut search_context,
-                        &from_coord,
-                        &to_coord,
-                    ) {
-                        Ok(transfer_path) => Some(transfer_path.shape),
-                        Err(err) => {
-                            error!(
-                                "Failed to calculate transfer path: {}, step: {:?}",
-                                err, transfer
-                            );
-                            None
+                    // Use Valhalla transfer path if available and enabled, otherwise create a straight line
+                    let transfer_shape = if let (Some(tg), Some(ref mut ctx)) =
+                        (if use_valhalla { self.transfer_graph.as_ref() } else { None }, &mut search_context)
+                    {
+                        match tg.transfer_path(ctx, &from_coord, &to_coord) {
+                            Ok(transfer_path) => Some(transfer_path.shape),
+                            Err(err) => {
+                                error!(
+                                    "Failed to calculate transfer path: {}, step: {:?}",
+                                    err, transfer
+                                );
+                                None
+                            }
                         }
+                    } else {
+                        // Generate a simple straight-line polyline
+                        Some(polyline::encode_coordinates(
+                            vec![from_coord, to_coord],
+                            5,
+                        ).unwrap_or_default())
                     };
                     Some(SolariLeg::Transfer {
                         start_time: OffsetDateTime::from_unix_timestamp(
@@ -806,17 +884,20 @@ where
                 ]));
             }
             // Mark routes based on stops that were marked in the previous round.
+            let marked_routes_count: usize;
             {
                 let mut new_marked_routes = self.marked_routes[round as usize].borrow_mut();
                 for val in &mut (*new_marked_routes) {
                     *val = TripStopTime::marked();
                 }
+                let mut stops_to_explore = 0;
                 for (stop_id, stop_marked) in
                     self.marked_stops[round as usize - 1].iter_mut().enumerate()
                 {
                     if *stop_marked != StopMark::Marked {
                         continue;
                     }
+                    stops_to_explore += 1;
                     *stop_marked = StopMark::MarkedForTransfersOnly;
                     Self::explore_routes_for_marked_stop(
                         self.timetable,
@@ -828,6 +909,9 @@ where
                             .final_time,
                     );
                 }
+                info!("RAPTOR Round {}: Exploring routes from {} marked stops", round, stops_to_explore);
+                marked_routes_count = new_marked_routes.iter().filter(|r| r.trip_index != usize::MAX).count();
+                info!("RAPTOR Round {}: Found {} routes to scan", round, marked_routes_count);
             }
 
             let mut marked_stops_count = 0usize;
@@ -923,7 +1007,7 @@ where
                     }
                 }
             }
-            debug!("Marked {} new stops", marked_stops_count);
+            info!("RAPTOR Round {}: Marked {} new stops via transit", round, marked_stops_count);
             marked_stops_total += marked_stops_count;
 
             if marked_stops_count == 0 {
@@ -979,9 +1063,9 @@ where
                 }
             }
         }
-        debug!(
-            "Marked {} of {} transfers.",
-            marked_transfers_count, total_transfers_count
+        info!(
+            "RAPTOR Round {}: Marked {} of {} transfers",
+            round, marked_transfers_count, total_transfers_count
         );
 
         marked_stops_total > 0 || marked_transfers_count > 0
@@ -1042,9 +1126,11 @@ where
     pub async fn route(&mut self) {
         let mut round = 1; // Zero is reserved for start costs.
         let mut marked_stops = true;
+        info!("RAPTOR: Starting routing algorithm");
         while marked_stops {
             if let Some(max_steps) = self.max_steps {
                 if round > max_steps {
+                    info!("RAPTOR: Stopping at round {} due to max_steps limit", round);
                     break;
                 }
             }
@@ -1052,11 +1138,20 @@ where
                 (self.max_step_delta, self.fewest_rounds_to_target())
             {
                 if round >= best_rounds_to_target + max_step_delta {
+                    info!("RAPTOR: Stopping at round {} due to reaching target + delta", round);
                     break;
                 }
             }
+            info!("RAPTOR: Starting round {}", round);
             marked_stops = self.do_round(round as u32).await;
+            info!("RAPTOR: Round {} completed, marked_stops={}", round, marked_stops);
             round += 1;
+        }
+        info!("RAPTOR: Routing completed after {} rounds", round - 1);
+        if let Some(best_round) = self.fewest_rounds_to_target() {
+            info!("RAPTOR: Best route found in {} rounds", best_round);
+        } else {
+            info!("RAPTOR: No route to target found");
         }
     }
 }

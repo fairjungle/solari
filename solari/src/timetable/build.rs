@@ -39,7 +39,7 @@ fn process_gtfs<'a>(
 pub async fn concat_timetables<'a>(
     paths: &[PathBuf],
     base_path: &PathBuf,
-    valhalla_tile_path: &PathBuf,
+    valhalla_tile_path: Option<&PathBuf>,
 ) -> Result<MmapTimetable<'a>, anyhow::Error> {
     let paths = paths.to_vec();
 
@@ -56,7 +56,7 @@ pub async fn concat_timetables<'a>(
 pub async fn timetable_from_feeds<'a>(
     paths: &[PathBuf],
     base_path: &PathBuf,
-    valhalla_tile_path: &PathBuf,
+    valhalla_tile_path: Option<&PathBuf>,
     start_date: Option<NaiveDate>,
     num_days: Option<u16>,
 ) -> Result<MmapTimetable<'a>, anyhow::Error> {

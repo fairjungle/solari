@@ -26,8 +26,14 @@ pub async fn fix_golden_test_cases(goldens_dir: PathBuf) -> Result<()> {
     // Open the timetable
     let timetable = MmapTimetable::open(&test_dir.path().join("timetable"))?;
 
-    // Create a router
-    let router = Router::new(timetable, goldens_dir.join("valhalla_tiles"))?;
+    // Create a router (use Valhalla tiles if available)
+    let valhalla_path = goldens_dir.join("valhalla_tiles");
+    let valhalla_option = if valhalla_path.exists() {
+        Some(valhalla_path)
+    } else {
+        None
+    };
+    let router = Router::new(timetable, valhalla_option)?;
 
     // Read and process all .json files in $goldens_dir/cases
     for entry in fs::read_dir(&goldens_dir.join("cases"))? {
@@ -58,6 +64,7 @@ pub async fn fix_golden_test_cases(goldens_dir: PathBuf) -> Result<()> {
                             Some(1000),
                             Some(6),
                             Some(4),
+                            true, // use_valhalla
                         )
                         .await;
 

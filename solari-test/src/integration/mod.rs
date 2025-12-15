@@ -79,6 +79,7 @@ async fn test_golden<'a>(
             Some(1000),
             Some(6),
             Some(4),
+            true, // use_valhalla
         )
         .await;
 
@@ -100,7 +101,14 @@ pub async fn run_test_suite(goldens_dir: PathBuf) -> anyhow::Result<()> {
 
     debug!("Built timetable");
 
-    let router = Router::new(timetable, goldens_dir.join("valhalla_tiles"))?;
+    // Use Valhalla tiles if available
+    let valhalla_path = goldens_dir.join("valhalla_tiles");
+    let valhalla_option = if valhalla_path.exists() {
+        Some(valhalla_path)
+    } else {
+        None
+    };
+    let router = Router::new(timetable, valhalla_option)?;
 
     let mut all_ok = true;
     // Read and parse all .json files in $goldens_dir/cases
@@ -146,7 +154,14 @@ pub async fn expand_test_suite(goldens_dir: PathBuf) -> anyhow::Result<()> {
 
     debug!("Built timetable");
 
-    let router = Router::new(timetable, goldens_dir.join("valhalla_tiles"))?;
+    // Use Valhalla tiles if available
+    let valhalla_path = goldens_dir.join("valhalla_tiles");
+    let valhalla_option = if valhalla_path.exists() {
+        Some(valhalla_path)
+    } else {
+        None
+    };
+    let router = Router::new(timetable, valhalla_option)?;
 
     // Load parameters from params.json
     let params = load_timetable_params(&goldens_dir)?;
@@ -198,6 +213,7 @@ pub async fn expand_test_suite(goldens_dir: PathBuf) -> anyhow::Result<()> {
                 Some(1000),
                 Some(4),
                 Some(2),
+                true, // use_valhalla
             )
             .await;
 

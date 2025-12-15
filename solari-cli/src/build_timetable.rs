@@ -1,3 +1,4 @@
+use chrono::NaiveDate;
 use clap::Parser;
 use solari::timetable::build::{concat_timetables, timetable_from_feeds};
 use std::{fs, path::PathBuf};
@@ -9,11 +10,17 @@ pub struct BuildArgs {
     #[arg(long)]
     pub gtfs_path: PathBuf,
     #[arg(long)]
-    pub valhalla_tiles: PathBuf,
+    pub valhalla_tiles: Option<PathBuf>,
     #[arg(short, long, default_value_t = 1)]
     pub num_threads: usize,
     #[arg(long, default_value_t = false)]
     pub concat_only: bool,
+    /// Start date for timetable in YYYY-MM-DD format (e.g., 2025-06-03)
+    #[arg(long)]
+    pub start_date: Option<NaiveDate>,
+    /// Number of days to include in timetable
+    #[arg(long)]
+    pub num_days: Option<u16>,
 }
 
 pub async fn run_build_timetable(args: BuildArgs) -> Result<(), anyhow::Error> {
@@ -27,7 +34,7 @@ pub async fn run_build_timetable(args: BuildArgs) -> Result<(), anyhow::Error> {
             .map(|p| p.unwrap().path())
             .collect();
 
-        let _timetable = concat_timetables(&paths, &args.base_path.into(), &args.valhalla_tiles)
+        let _timetable = concat_timetables(&paths, &args.base_path.into(), args.valhalla_tiles.as_ref())
             .await
             .unwrap();
     } else if fs::metadata(&args.gtfs_path).unwrap().is_dir() {
@@ -39,9 +46,9 @@ pub async fn run_build_timetable(args: BuildArgs) -> Result<(), anyhow::Error> {
         let _timetable = timetable_from_feeds(
             &paths,
             &args.base_path.into(),
-            &args.valhalla_tiles,
-            None,
-            None,
+            args.valhalla_tiles.as_ref(),
+            args.start_date,
+            args.num_days,
         )
         .await
         .unwrap();
@@ -49,9 +56,9 @@ pub async fn run_build_timetable(args: BuildArgs) -> Result<(), anyhow::Error> {
         let _timetable = timetable_from_feeds(
             &[args.gtfs_path.into()],
             &args.base_path.into(),
-            &args.valhalla_tiles,
-            None,
-            None,
+            args.valhalla_tiles.as_ref(),
+            args.start_date,
+            args.num_days,
         )
         .await
         .unwrap();

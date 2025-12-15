@@ -22,6 +22,9 @@ async fn plan(
     let to = LatLng::from_degrees(request.0.to.lat, request.0.to.lon);
 
     let max_transfers = usize::min(5, request.0.max_transfers.0);
+    let num_itineraries = usize::min(10, request.0.num_itineraries.max(1));
+    // Limit max_distance to 50km for performance
+    let max_distance = request.0.max_distance.min(50000.0).max(100.0);
 
     return Json(
         router
@@ -29,10 +32,11 @@ async fn plan(
                 Time::from_epoch_seconds(request.0.start_at.unix_timestamp() as u32),
                 from,
                 to,
-                Some(1500f64),
+                Some(max_distance),
                 Some(1000),
                 Some(max_transfers),
-                Some(2),
+                Some(num_itineraries),
+                request.0.use_valhalla,
             )
             .await,
     );
@@ -56,7 +60,7 @@ fn rocket() -> _ {
     let args = ServeArgs::parse();
     let router = Router::new(
         MmapTimetable::open(&args.base_path).expect("Failed to open timetable"),
-        args.valhalla_tile_path.unwrap_or(args.base_path),
+        args.valhalla_tile_path,
     )
     .expect("Failed to build router");
 

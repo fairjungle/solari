@@ -16,7 +16,7 @@ use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use redb::Database;
 use rstar::RTree;
 use s2::latlng::LatLng;
-use solari_geomath::lat_lng_to_cartesian;
+use solari_geomath::{lat_lng_to_cartesian, EARTH_RADIUS_APPROX};
 use solari_spatial::{SphereIndex, SphereIndexMmap};
 use solari_transfers::{
     fast_paths::{FastGraph, FastGraphStatic},
@@ -440,7 +440,7 @@ impl<'a> MmapTimetable<'a> {
     pub async fn concatenate<'b>(
         timetables: &[MmapTimetable<'b>],
         base_path: &PathBuf,
-        valhalla_tile_path: &PathBuf,
+        valhalla_tile_path: Option<&PathBuf>,
     ) -> MmapTimetable<'b> {
         {
             let total_routes: usize = timetables.iter().map(|tt| tt.routes().len()).sum();
@@ -653,7 +653,7 @@ impl<'a> MmapTimetable<'a> {
 
     pub(crate) async fn calculate_transfers(
         &mut self,
-        valhalla_tile_path: &PathBuf,
+        valhalla_tile_path: Option<&PathBuf>,
     ) -> Result<(), Error> {
         {
             let mut rtree = RTree::<IndexedStop>::new();
@@ -670,27 +670,34 @@ impl<'a> MmapTimetable<'a> {
         }
         assert_eq!(self.stops().len(), self.rtree.size());
 
-        info!("Opening transfer graph");
-        let transfer_graph = Arc::new(
-            TransferGraph::<FastGraphStatic, SphereIndexMmap<usize>>::read_from_dir(
-                valhalla_tile_path.clone(),
-                Arc::new(redb::Database::open(
-                    valhalla_tile_path.join("graph_metadata.db"),
-                )?),
-            )?,
-        );
+        let transfers: Vec<Vec<Transfer>> = if let Some(valhalla_path) = valhalla_tile_path {
+            info!("Opening transfer graph from Valhalla tiles");
+            let transfer_graph = Arc::new(
+                TransferGraph::<FastGraphStatic, SphereIndexMmap<usize>>::read_from_dir(
+                    valhalla_path.clone(),
+                    Arc::new(redb::Database::open(
+                        valhalla_path.join("graph_metadata.db"),
+                    )?),
+                )?,
+            );
 
-        info!("Calculating transfer times");
-        let transfers: Vec<Vec<Transfer>> = self
-            .stops()
-            .par_iter()
-            .map_with(
-                TransferGraphSearcher::new(transfer_graph.clone()),
-                |searcher, from_stop| {
-                    self.calculate_transfer_matrix(&transfer_graph, searcher, from_stop)
-                },
-            )
-            .collect();
+            info!("Calculating transfer times using Valhalla");
+            self.stops()
+                .par_iter()
+                .map_with(
+                    TransferGraphSearcher::new(transfer_graph.clone()),
+                    |searcher, from_stop| {
+                        self.calculate_transfer_matrix(&transfer_graph, searcher, from_stop)
+                    },
+                )
+                .collect()
+        } else {
+            info!("Calculating transfer times using distance-based estimation (no Valhalla)");
+            self.stops()
+                .par_iter()
+                .map(|from_stop| self.calculate_transfer_matrix_distance_based(from_stop))
+                .collect()
+        };
 
         let transfer_index_file = File::options()
             .write(true)
@@ -776,6 +783,37 @@ impl<'a> MmapTimetable<'a> {
                     )
                     .ok()?
                     / WALK_SPEED_MM_PER_SECOND;
+                Some(Transfer {
+                    to: to_stop.id(),
+                    from: stop.id(),
+                    time: transfer_time,
+                })
+            })
+            .collect()
+    }
+
+    /// Calculate transfer times using straight-line distance (no Valhalla needed)
+    fn calculate_transfer_matrix_distance_based(&self, stop: &Stop) -> Vec<Transfer> {
+        let transfer_candidates = self.generate_transfer_candidates(stop);
+        let from_location = stop.location();
+
+        transfer_candidates
+            .iter()
+            .filter_map(|to_stop| {
+                // Skip self-transfers
+                if to_stop.id() == stop.id() {
+                    return None;
+                }
+
+                let to_location = to_stop.location();
+                // Calculate haversine distance in meters
+                let distance_rad = from_location.distance(&to_location).rad();
+                let distance_m = distance_rad * EARTH_RADIUS_APPROX;
+
+                // Convert to walk time: distance_m / (WALK_SPEED_MM_PER_SECOND / 1000)
+                // = distance_m * 1000 / WALK_SPEED_MM_PER_SECOND
+                let transfer_time = (distance_m * 1000.0 / WALK_SPEED_MM_PER_SECOND as f64) as u64;
+
                 Some(Transfer {
                     to: to_stop.id(),
                     from: stop.id(),

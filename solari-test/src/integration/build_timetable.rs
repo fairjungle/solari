@@ -34,7 +34,14 @@ pub(crate) async fn build_timetable<'a>(
         }
     }
     let timetable_path = test_dir.as_ref().join("timetable");
+
+    // Check if valhalla_tiles directory exists (must be before consuming goldens_dir)
     let valhalla_path = goldens_dir.as_ref().join("valhalla_tiles");
+    let valhalla_option = if valhalla_path.exists() {
+        Some(valhalla_path)
+    } else {
+        None
+    };
 
     // Load parameters from params.json
     let params = load_timetable_params(goldens_dir)?;
@@ -42,7 +49,7 @@ pub(crate) async fn build_timetable<'a>(
     solari::timetable::build::timetable_from_feeds(
         &zip_files,
         &timetable_path,
-        &valhalla_path,
+        valhalla_option.as_ref(),
         Some(params.start_date),
         Some(params.num_days),
     )

@@ -142,6 +142,11 @@ impl<'a> Trip {
     pub fn metadata(&self, timetable: &'a dyn Timetable<'a>) -> TripMetadata {
         timetable.trip_metadata(self).clone()
     }
+
+    #[inline]
+    pub fn trip_index(&self) -> usize {
+        self.trip_index
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

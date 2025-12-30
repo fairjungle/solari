@@ -70,7 +70,7 @@ async fn test_golden<'a>(
 
     let start_time = Time::from_epoch_seconds(golden.start_time.unix_timestamp() as u32);
 
-    let route = router
+    let mut route = router
         .route(
             start_time,
             from,
@@ -79,12 +79,23 @@ async fn test_golden<'a>(
             Some(1000),
             Some(6),
             Some(4),
-            true, // use_valhalla
+            true,  // use_valhalla
+            false, // include_intermediate_stops
+            false, // search_until_end_of_day
         )
         .await;
 
-    if golden.route != Some(route.clone()) {
-        print_golden_diff(golden.route.as_ref().unwrap(), &route);
+    // Strip stats for comparison - they vary between runs
+    route.stats = None;
+
+    // Also strip stats from golden for comparison
+    let mut golden_route = golden.route.clone();
+    if let Some(ref mut r) = golden_route {
+        r.stats = None;
+    }
+
+    if golden_route != Some(route.clone()) {
+        print_golden_diff(golden_route.as_ref().unwrap(), &route);
         bail!(format!("Golden {:?} failed diff", golden_filename))
     }
     Ok(())
@@ -204,7 +215,7 @@ pub async fn expand_test_suite(goldens_dir: PathBuf) -> anyhow::Result<()> {
         )
         .unwrap();
 
-        let route = router
+        let mut route = router
             .route(
                 Time::from_epoch_seconds(start_time.unix_timestamp() as u32),
                 from_location.unwrap(),
@@ -213,9 +224,14 @@ pub async fn expand_test_suite(goldens_dir: PathBuf) -> anyhow::Result<()> {
                 Some(1000),
                 Some(4),
                 Some(2),
-                true, // use_valhalla
+                true,  // use_valhalla
+                false, // include_intermediate_stops
+                false, // search_until_end_of_day
             )
             .await;
+
+        // Strip stats from golden - they vary between runs
+        route.stats = None;
 
         // Create a Golden struct and write it to a file
         let golden = Golden {

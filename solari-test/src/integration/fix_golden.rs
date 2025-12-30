@@ -64,7 +64,9 @@ pub async fn fix_golden_test_cases(goldens_dir: PathBuf) -> Result<()> {
                             Some(1000),
                             Some(6),
                             Some(4),
-                            true, // use_valhalla
+                            true,  // use_valhalla
+                            false, // include_intermediate_stops
+                            false, // search_until_end_of_day
                         )
                         .await;
 

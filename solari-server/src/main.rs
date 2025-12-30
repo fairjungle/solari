@@ -1,14 +1,15 @@
 use std::path::PathBuf;
 
-use clap::Parser;
-use rocket::{State, serde::json::Json};
+use clap::{Parser, Subcommand};
+use rocket::serde::json::{serde_json, Json};
+use rocket::State;
 use s2::latlng::LatLng;
 use solari::{
     api::{request::SolariRequest, response::SolariResponse},
     route::Router,
-    timetable::{Time, mmap::MmapTimetable},
+    timetable::{mmap::MmapTimetable, Time},
 };
-use tracing_subscriber::FmtSubscriber;
+use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 #[macro_use]
 extern crate rocket;
@@ -17,55 +18,187 @@ extern crate rocket;
 async fn plan(
     request: Json<SolariRequest>,
     router: &State<Router<'_, MmapTimetable<'_>>>,
-) -> Json<SolariResponse> {
-    let from = LatLng::from_degrees(request.0.from.lat, request.0.from.lon);
-    let to = LatLng::from_degrees(request.0.to.lat, request.0.to.lon);
+) -> Result<Json<SolariResponse>, rocket::http::Status> {
+    match execute_request(&request.0, router.inner()).await {
+        Ok(response) => Ok(Json(response)),
+        Err(_) => Err(rocket::http::Status::BadRequest),
+    }
+}
 
-    let max_transfers = usize::min(5, request.0.max_transfers.0);
-    let num_itineraries = usize::min(10, request.0.num_itineraries.max(1));
+async fn execute_request<'a, T: solari::timetable::Timetable<'a>>(
+    request: &SolariRequest,
+    router: &'a Router<'a, T>,
+) -> Result<SolariResponse, &'static str> {
+    let start_datetime = request
+        .get_start_datetime()
+        .ok_or("Missing start_at or start_at_iso")?;
+
+    let from = LatLng::from_degrees(request.from.lat, request.from.lon);
+    let to = LatLng::from_degrees(request.to.lat, request.to.lon);
+
+    let max_transfers = usize::min(5, request.max_transfers.0);
+    let num_itineraries = usize::min(100, request.num_itineraries.max(1));
     // Limit max_distance to 50km for performance
-    let max_distance = request.0.max_distance.min(50000.0).max(100.0);
+    let max_distance = request.max_distance.min(50000.0).max(100.0);
 
-    return Json(
-        router
-            .route(
-                Time::from_epoch_seconds(request.0.start_at.unix_timestamp() as u32),
-                from,
-                to,
-                Some(max_distance),
-                Some(1000),
-                Some(max_transfers),
-                Some(num_itineraries),
-                request.0.use_valhalla,
-            )
-            .await,
-    );
+    Ok(router
+        .route(
+            Time::from_epoch_seconds(start_datetime.unix_timestamp() as u32),
+            from,
+            to,
+            Some(max_distance),
+            Some(1000),
+            Some(max_transfers),
+            Some(num_itineraries),
+            request.use_valhalla,
+            request.include_intermediate_stops,
+            request.search_until_end_of_day,
+        )
+        .await)
 }
 
 #[derive(Parser)]
-struct ServeArgs {
+#[command(name = "solari-server")]
+#[command(about = "Solari transit routing server")]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+
+    // Legacy arguments for backward compatibility (no subcommand = serve)
     #[arg(long)]
-    base_path: PathBuf,
+    base_path: Option<PathBuf>,
     #[arg(long)]
     valhalla_tile_path: Option<PathBuf>,
     #[arg(short, long)]
     port: Option<u16>,
 }
 
-#[launch]
-fn rocket() -> _ {
-    tracing::subscriber::set_global_default(FmtSubscriber::new())
-        .expect("setting tracing default failed");
+#[derive(Subcommand)]
+enum Commands {
+    /// Start the HTTP server (default if no subcommand given)
+    Serve {
+        #[arg(long)]
+        base_path: PathBuf,
+        #[arg(long)]
+        valhalla_tile_path: Option<PathBuf>,
+        #[arg(short, long)]
+        port: Option<u16>,
+    },
+    /// Execute a single routing query and print result to stdout
+    Query {
+        #[arg(long)]
+        base_path: PathBuf,
+        #[arg(long)]
+        valhalla_tile_path: Option<PathBuf>,
+        /// JSON request (SolariRequest format)
+        #[arg(long)]
+        request: String,
+    },
+}
 
-    let args = ServeArgs::parse();
+fn main() {
+    // Configure tracing to output to stderr so stdout is clean for JSON output
+    tracing_subscriber::registry()
+        .with(fmt::layer().with_writer(std::io::stderr))
+        .init();
+
+    let cli = Cli::parse();
+
+    // Determine which mode to run
+    match cli.command {
+        Some(Commands::Query {
+            base_path,
+            valhalla_tile_path,
+            request,
+        }) => {
+            // CLI query mode
+            run_query(base_path, valhalla_tile_path, request);
+        }
+        Some(Commands::Serve {
+            base_path,
+            valhalla_tile_path,
+            port,
+        }) => {
+            // Explicit serve subcommand
+            run_server(base_path, valhalla_tile_path, port);
+        }
+        None => {
+            // Legacy mode: no subcommand, use top-level args
+            if let Some(base_path) = cli.base_path {
+                run_server(base_path, cli.valhalla_tile_path, cli.port);
+            } else {
+                eprintln!("Error: --base-path is required");
+                eprintln!("Usage: solari-server --base-path <PATH>");
+                eprintln!("       solari-server serve --base-path <PATH>");
+                eprintln!("       solari-server query --base-path <PATH> --request '<JSON>'");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+fn run_query(base_path: PathBuf, valhalla_tile_path: Option<PathBuf>, request_json: String) {
+    // Parse the request
+    let request: SolariRequest = match serde_json::from_str(&request_json) {
+        Ok(req) => req,
+        Err(e) => {
+            eprintln!("Error parsing request JSON: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    // Open timetable
+    let timetable = match MmapTimetable::open(&base_path) {
+        Ok(tt) => tt,
+        Err(e) => {
+            eprintln!("Error opening timetable at {:?}: {}", base_path, e);
+            std::process::exit(1);
+        }
+    };
+
+    // Build router
+    let router = match Router::new(timetable, valhalla_tile_path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Error building router: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    // Execute query using tokio runtime
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let response = match rt.block_on(execute_request(&request, &router)) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Error executing request: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    // Print response as JSON
+    match serde_json::to_string_pretty(&response) {
+        Ok(json) => println!("{}", json),
+        Err(e) => {
+            eprintln!("Error serializing response: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_server(base_path: PathBuf, valhalla_tile_path: Option<PathBuf>, port: Option<u16>) {
     let router = Router::new(
-        MmapTimetable::open(&args.base_path).expect("Failed to open timetable"),
-        args.valhalla_tile_path,
+        MmapTimetable::open(&base_path).expect("Failed to open timetable"),
+        valhalla_tile_path,
     )
     .expect("Failed to build router");
 
-    rocket::build()
-        .manage(router)
-        .configure(rocket::Config::figment().merge(("port", args.port.unwrap_or(8000))))
-        .mount("/", routes![plan])
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let _ = rocket::build()
+            .manage(router)
+            .configure(rocket::Config::figment().merge(("port", port.unwrap_or(8000))))
+            .mount("/", routes![plan])
+            .launch()
+            .await;
+    });
 }

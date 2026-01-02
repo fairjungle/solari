@@ -6,6 +6,7 @@ use std::{
     pin::Pin,
     slice,
     sync::Arc,
+    time::Instant,
 };
 
 use anyhow::{Error, Ok};
@@ -56,6 +57,9 @@ pub struct MmapTimetable<'a> {
     rtree: RTree<IndexedStop>,
 
     metadata_db: redb::Database,
+
+    /// Duration of prefetch operation in microseconds (if prefetch was called)
+    prefetch_duration_us: Option<u64>,
 
     phantom: &'a PhantomData<()>,
 }
@@ -178,6 +182,10 @@ impl<'a> Timetable<'a> for MmapTimetable<'a> {
             None
         }
     }
+
+    fn prefetch_duration_us(&self) -> Option<u64> {
+        self.prefetch_duration_us
+    }
 }
 
 impl<'a> MmapTimetable<'a> {
@@ -265,6 +273,7 @@ impl<'a> MmapTimetable<'a> {
             transfers_slice: transfers,
 
             metadata_db,
+            prefetch_duration_us: None,
         };
         Ok(table)
     }
@@ -318,6 +327,67 @@ impl<'a> MmapTimetable<'a> {
             Pin::new(backing_transfers),
             metadata_db,
         )
+    }
+
+    /// Prefetch all memory-mapped data into RAM by reading every page.
+    /// This forces the OS to load all data from disk, avoiding page faults during queries.
+    /// Returns the duration of the prefetch operation in microseconds.
+    pub fn prefetch(&mut self) -> u64 {
+        // Use system page size (typically 4KB on Intel, 16KB on Apple Silicon)
+        let page_size = page_size::get();
+        info!("Prefetching mmap data into memory (page size: {} KB)...", page_size / 1024);
+        let start = Instant::now();
+
+        // Read every page to force loading into memory
+        // We use a volatile read to prevent the compiler from optimizing this away
+        let mut checksum: u8 = 0;
+
+        // Helper to prefetch a slice
+        fn prefetch_slice(slice: &[u8], page_size: usize, checksum: &mut u8) {
+            for chunk in slice.chunks(page_size) {
+                // Read first byte of each page to trigger page fault
+                *checksum = checksum.wrapping_add(chunk[0]);
+            }
+        }
+
+        prefetch_slice(&self.backing_routes, page_size, &mut checksum);
+        prefetch_slice(&self.backing_route_stops, page_size, &mut checksum);
+        prefetch_slice(&self.backing_route_trips, page_size, &mut checksum);
+        prefetch_slice(&self.backing_stops, page_size, &mut checksum);
+        prefetch_slice(&self.backing_stop_routes, page_size, &mut checksum);
+        prefetch_slice(&self.backing_trip_stop_times, page_size, &mut checksum);
+        prefetch_slice(&self.backing_transfer_index, page_size, &mut checksum);
+        prefetch_slice(&self.backing_transfers, page_size, &mut checksum);
+
+        // Use checksum to prevent optimization (black_box alternative)
+        if checksum == 255 {
+            debug!("Prefetch checksum: {}", checksum);
+        }
+
+        let duration_us = start.elapsed().as_micros() as u64;
+        self.prefetch_duration_us = Some(duration_us);
+
+        let total_bytes = self.backing_routes.len()
+            + self.backing_route_stops.len()
+            + self.backing_route_trips.len()
+            + self.backing_stops.len()
+            + self.backing_stop_routes.len()
+            + self.backing_trip_stop_times.len()
+            + self.backing_transfer_index.len()
+            + self.backing_transfers.len();
+
+        info!(
+            "Prefetch complete: {} MB loaded in {} ms",
+            total_bytes / (1024 * 1024),
+            duration_us / 1000
+        );
+
+        duration_us
+    }
+
+    /// Returns the duration of the last prefetch operation in microseconds, if any.
+    pub fn prefetch_duration_us(&self) -> Option<u64> {
+        self.prefetch_duration_us
     }
 
     pub fn from_in_memory(

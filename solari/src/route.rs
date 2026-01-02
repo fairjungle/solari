@@ -291,6 +291,7 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
                 total_duration_us: overall_duration.as_micros() as u64,
                 total_stops: self.timetable.stop_count(),
                 total_routes: self.timetable.routes().len(),
+                prefetch_duration_us: self.timetable.prefetch_duration_us(),
             }),
         }
     }

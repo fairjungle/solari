@@ -54,6 +54,9 @@ pub struct SearchStats {
     pub total_stops: usize,
     /// Total number of routes in the timetable.
     pub total_routes: usize,
+    /// Duration of the initial mmap prefetch in microseconds (if prefetch was performed at startup).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefetch_duration_us: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]

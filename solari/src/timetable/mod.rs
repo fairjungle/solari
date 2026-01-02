@@ -41,6 +41,12 @@ pub trait Timetable<'a> {
     fn trip_metadata(&'a self, trip: &Trip) -> TripMetadata;
 
     fn route_shape(&'a self, route: &Route) -> Option<Vec<ShapeCoordinate>>;
+
+    /// Returns the duration of the mmap prefetch operation in microseconds, if available.
+    /// This is only meaningful for memory-mapped timetables that have called prefetch().
+    fn prefetch_duration_us(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(

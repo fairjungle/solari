@@ -148,13 +148,16 @@ fn run_query(base_path: PathBuf, valhalla_tile_path: Option<PathBuf>, request_js
     };
 
     // Open timetable
-    let timetable = match MmapTimetable::open(&base_path) {
+    let mut timetable = match MmapTimetable::open(&base_path) {
         Ok(tt) => tt,
         Err(e) => {
             eprintln!("Error opening timetable at {:?}: {}", base_path, e);
             std::process::exit(1);
         }
     };
+
+    // Prefetch all mmap data into memory
+    timetable.prefetch();
 
     // Build router
     let router = match Router::new(timetable, valhalla_tile_path) {
@@ -186,11 +189,11 @@ fn run_query(base_path: PathBuf, valhalla_tile_path: Option<PathBuf>, request_js
 }
 
 fn run_server(base_path: PathBuf, valhalla_tile_path: Option<PathBuf>, port: Option<u16>) {
-    let router = Router::new(
-        MmapTimetable::open(&base_path).expect("Failed to open timetable"),
-        valhalla_tile_path,
-    )
-    .expect("Failed to build router");
+    let mut timetable = MmapTimetable::open(&base_path).expect("Failed to open timetable");
+    // Prefetch all mmap data into memory to avoid page faults during queries
+    timetable.prefetch();
+
+    let router = Router::new(timetable, valhalla_tile_path).expect("Failed to build router");
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {

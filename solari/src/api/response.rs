@@ -14,6 +14,27 @@ pub enum ResponseStatus {
     TooLate,
 }
 
+/// Detailed timing breakdown for a RAPTOR round.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct RoundTimings {
+    /// Time spent initializing vectors (cloning, allocating).
+    pub init_us: u64,
+    /// Time spent resetting the marked_routes array.
+    pub reset_routes_us: u64,
+    /// Time spent marking routes from marked stops.
+    pub mark_routes_us: u64,
+    /// Number of trips examined during route marking.
+    pub trips_examined: usize,
+    /// Number of routes checked during route marking.
+    pub routes_checked: usize,
+    /// Time spent scanning routes (the main transit phase).
+    pub scan_routes_us: u64,
+    /// Number of stops pruned by target pruning (arrival >= best target arrival).
+    pub target_pruned_stops: usize,
+    /// Time spent processing transfers.
+    pub transfers_us: u64,
+}
+
 /// Statistics for a single RAPTOR round.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct RoundStats {
@@ -25,6 +46,9 @@ pub struct RoundStats {
     pub marked_transfers: usize,
     /// Duration of this round in microseconds.
     pub duration_us: u64,
+    /// Detailed timing breakdown (optional).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timings: Option<RoundTimings>,
 }
 
 /// Statistics for a single itinerary search.

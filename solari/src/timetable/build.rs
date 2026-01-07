@@ -21,7 +21,7 @@ fn process_gtfs<'a>(
         bail!(format!("Failed to load feed: {:?}", path));
     };
     debug!("Processing feed: {:?}", path);
-    let in_memory_timetable_builder = InMemoryTimetableBuilder::new(&feed, start_date, num_days)?;
+    let in_memory_timetable_builder = InMemoryTimetableBuilder::new(&feed, path, start_date, num_days)?;
     let hash = {
         let mut hasher = DefaultHasher::new();
         hasher.write(path.to_str().unwrap().as_bytes());

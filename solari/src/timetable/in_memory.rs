@@ -1,6 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    f32, u32,
+    f32,
+    io::{BufRead, BufReader},
+    path::Path,
+    u32,
 };
 
 use anyhow::bail;
@@ -12,6 +15,7 @@ use gtfs_structures::{Agency, Gtfs, StopTime};
 use rstar::RTree;
 use s2::{cellid::CellID, latlng::LatLng};
 use tracing::{debug, warn};
+use zip::ZipArchive;
 
 use crate::{
     spatial::IndexedStop,
@@ -155,6 +159,8 @@ pub struct InMemoryTimetableBuilder {
     stop_table: BTreeMap<StopKey, StopData>,
     route_index: BTreeMap<RouteKey, RouteId>,
     route_table: BTreeMap<RouteId, RouteData>,
+    /// Maps stop_id to transfer_only flag (parsed from custom GTFS field)
+    transfer_only_by_stop_id: HashMap<String, bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialOrd, PartialEq, Eq, Ord)]
@@ -219,9 +225,13 @@ struct StopData {
 impl<'a> InMemoryTimetableBuilder {
     pub fn new(
         gtfs: &Gtfs,
+        gtfs_path: &Path,
         start_date: Option<NaiveDate>,
         num_days: Option<u16>,
     ) -> Result<Self, anyhow::Error> {
+        // Parse transfer_only from stops.txt (custom field not supported by gtfs_structures)
+        let transfer_only_by_stop_id = Self::parse_transfer_only_from_gtfs(gtfs_path)?;
+
         let mut builder = InMemoryTimetableBuilder {
             next_stop_id: 0,
             next_stop_route_id: 0,
@@ -233,9 +243,69 @@ impl<'a> InMemoryTimetableBuilder {
             stop_table: BTreeMap::new(),
             route_index: BTreeMap::new(),
             route_table: BTreeMap::new(),
+            transfer_only_by_stop_id,
         };
         builder.preprocess_gtfs(gtfs, start_date, num_days)?;
         Ok(builder)
+    }
+
+    /// Parses the custom transfer_only field from stops.txt in a GTFS zip file.
+    /// Returns a HashMap mapping stop_id to whether the stop is transfer-only.
+    fn parse_transfer_only_from_gtfs(gtfs_path: &Path) -> Result<HashMap<String, bool>, anyhow::Error> {
+        let mut transfer_only_map = HashMap::new();
+
+        let file = std::fs::File::open(gtfs_path)?;
+        let mut archive = ZipArchive::new(file)?;
+
+        // Try to find stops.txt in the archive
+        let stops_file = archive.by_name("stops.txt");
+        if stops_file.is_err() {
+            // No stops.txt found, return empty map
+            return Ok(transfer_only_map);
+        }
+        let stops_file = stops_file.unwrap();
+
+        let reader = BufReader::new(stops_file);
+        let mut lines = reader.lines();
+
+        // Parse header to find column indices
+        let header_line = match lines.next() {
+            Some(Ok(line)) => line,
+            _ => return Ok(transfer_only_map),
+        };
+
+        let headers: Vec<&str> = header_line.split(',').collect();
+        let stop_id_idx = headers.iter().position(|&h| h.trim() == "stop_id");
+        let transfer_only_idx = headers.iter().position(|&h| h.trim() == "transfer_only");
+
+        // If transfer_only column doesn't exist, return empty map
+        let (stop_id_idx, transfer_only_idx) = match (stop_id_idx, transfer_only_idx) {
+            (Some(sid), Some(toi)) => (sid, toi),
+            _ => return Ok(transfer_only_map),
+        };
+
+        // Parse data rows
+        for line_result in lines {
+            if let Ok(line) = line_result {
+                let fields: Vec<&str> = line.split(',').collect();
+                if fields.len() > stop_id_idx && fields.len() > transfer_only_idx {
+                    let stop_id = fields[stop_id_idx].trim().to_string();
+                    let transfer_only_str = fields[transfer_only_idx].trim();
+                    let transfer_only = transfer_only_str == "1";
+                    if transfer_only {
+                        transfer_only_map.insert(stop_id, true);
+                    }
+                }
+            }
+        }
+
+        debug!(
+            "Parsed transfer_only for {} stops ({} are transfer-only)",
+            transfer_only_map.len(),
+            transfer_only_map.values().filter(|&&v| v).count()
+        );
+
+        Ok(transfer_only_map)
     }
 
     fn lookup_stop_data(&'a mut self, gtfs_id: &String) -> &'a mut StopData {
@@ -572,10 +642,20 @@ impl<'a> InMemoryTimetableBuilder {
                 bail!("Can't process feeds containing stop IDs without lat/lng")
             };
             let s2cell: CellID = LatLng::from_degrees(lat, lng).into();
+
+            // Check if this stop is transfer-only
+            let transfer_only = self
+                .transfer_only_by_stop_id
+                .get(&stop_data.gtfs_id)
+                .copied()
+                .unwrap_or(false);
+
             let stop = Stop {
                 stop_index: stop_data.id.0,
                 s2cell: s2cell.0,
                 first_stop_route_index: self.next_stop_route_id,
+                transfer_only: if transfer_only { 1 } else { 0 },
+                _padding: [0; 7],
             };
             self.timetable.stops.push(stop);
             self.timetable

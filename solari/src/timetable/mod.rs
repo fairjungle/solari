@@ -57,6 +57,8 @@ pub struct Stop {
     stop_index: usize,
     s2cell: u64,
     first_stop_route_index: usize,
+    transfer_only: u8,
+    _padding: [u8; 7],
 }
 
 impl<'a> Stop {
@@ -77,6 +79,12 @@ impl<'a> Stop {
     #[inline]
     pub fn location(&self) -> LatLng {
         s2::cellid::CellID(self.s2cell).into()
+    }
+
+    /// Returns true if this stop is transfer-only (excluded from initial departure/arrival search)
+    #[inline]
+    pub fn is_transfer_only(&self) -> bool {
+        self.transfer_only != 0
     }
 
     pub fn metadata(&self, timetable: &'a dyn Timetable<'a>) -> gtfs_structures::Stop {

@@ -19,7 +19,7 @@ use tracing::{error, info, trace};
 
 use crate::{
     api::{
-        response::{ItineraryStats, ResponseStatus, RoundStats, SearchStats, SolariResponse},
+        response::{ItineraryStats, ResponseStatus, RoundStats, RoundTimings, SearchStats, SolariResponse},
         SolariItinerary, SolariLeg,
     },
     spatial::FAKE_WALK_SPEED_SECONDS_PER_METER,
@@ -64,6 +64,14 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
         })
     }
 
+    /// Minimum number of stops to find for departure/arrival search.
+    /// If fewer stops are found within the effective radius, the search continues.
+    const MIN_STOPS_REQUIRED: usize = 5;
+
+    /// Minimum search radius in meters (15km).
+    /// The search will never use a smaller radius than this.
+    const MIN_DISTANCE: f64 = 15000.0;
+
     pub fn nearest_stops(
         &'a self,
         location: LatLng,
@@ -72,23 +80,41 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
     ) -> Vec<&'a Stop> {
         let mut stops: Vec<&'a Stop> = vec![];
         assert!(max_stops.is_some() || max_distance.is_some());
-        for (count, (stop, dist_sq)) in self
+        let mut valid_count = 0;
+        // Query more candidates than needed since we filter out transfer-only stops.
+        // In dense urban areas with metro/bus (transfer-only), we may need to skip
+        // thousands of stops before finding mainline train stations.
+        let query_limit = 10000;
+        let candidates = self
             .timetable
-            .nearest_stops(location.lat.deg(), location.lng.deg(), 100)
-            .iter()
-            .enumerate()
-        {
+            .nearest_stops(location.lat.deg(), location.lng.deg(), query_limit);
+
+        // Effective max distance: at least MIN_DISTANCE (15km), or user's max_distance if larger
+        let effective_max_distance = max_distance
+            .map(|d| d.max(Self::MIN_DISTANCE))
+            .unwrap_or(Self::MIN_DISTANCE);
+
+        for (stop, dist) in candidates.iter() {
+            // Skip transfer-only stops (they're usable for routing but not as start/end points)
+            let actual_stop = self.timetable.stop(stop.id());
+
+            if actual_stop.is_transfer_only() {
+                continue;
+            }
+
             if let Some(max_stops) = max_stops {
-                if count >= max_stops {
+                if valid_count >= max_stops {
                     break;
                 }
             }
-            if let Some(max_distance) = max_distance {
-                if *dist_sq > max_distance {
+            if *dist > effective_max_distance {
+                // Beyond effective max: only continue if we need more stops
+                if valid_count >= Self::MIN_STOPS_REQUIRED {
                     break;
                 }
             }
-            stops.push(self.timetable.stop(stop.id()));
+            stops.push(actual_stop);
+            valid_count += 1;
         }
         stops
     }
@@ -195,6 +221,7 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
                     arrival: Time::epoch(),
                     trip: None,
                 }],
+                best_target_arrival: None,
             };
             // Skip walk cost after first iteration - we assume user is already at a station
             let skip_walk_cost = iteration > 0;
@@ -935,6 +962,9 @@ pub struct RouterContext<'a, T: Timetable<'a>> {
     max_steps: Option<usize>,
     max_step_delta: Option<usize>,
     step_log: Vec<InternalStep<'a>>,
+    /// Best known arrival time at any target stop (including walking cost to destination).
+    /// Used for target pruning optimization - stops on a route can be skipped if arrival >= this value.
+    best_target_arrival: Option<Time>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -952,6 +982,18 @@ impl<'a> InternalStepLocation<'a> {
     }
 }
 
+/// Timing breakdown for a single round.
+struct DoRoundTimings {
+    init_us: u64,
+    reset_routes_us: u64,
+    mark_routes_us: u64,
+    trips_examined: usize,
+    routes_checked: usize,
+    scan_routes_us: u64,
+    target_pruned_stops: usize,
+    transfers_us: u64,
+}
+
 /// Result of a single RAPTOR round.
 struct DoRoundResult {
     /// Whether any stops were marked (i.e., round made progress).
@@ -960,6 +1002,8 @@ struct DoRoundResult {
     marked_stops: usize,
     /// Number of transfers processed.
     marked_transfers: usize,
+    /// Detailed timing breakdown.
+    timings: DoRoundTimings,
 }
 
 impl<'a, 'b, T: Timetable<'a>> RouterContext<'a, T>
@@ -973,6 +1017,23 @@ where
             }
         }
         None
+    }
+
+    /// Recalculate the best arrival time at any target stop (including walking cost).
+    /// Called when a target stop is updated to maintain the cached value.
+    fn update_best_target_arrival(&mut self) {
+        let mut best: Option<Time> = None;
+        for round_times in &self.best_times_per_round {
+            for (target_id, walking_cost) in &self.targets {
+                if let Some(arrival) = &round_times[*target_id] {
+                    let total_time = arrival.final_time.plus_seconds(*walking_cost);
+                    if best.is_none() || total_time < best.unwrap() {
+                        best = Some(total_time);
+                    }
+                }
+            }
+        }
+        self.best_target_arrival = best;
     }
 
     fn maybe_update_arrival_time_and_route(
@@ -1046,6 +1107,11 @@ where
             }
             if marked {
                 self.marked_stops[round as usize][stop.id()] = StopMark::Marked;
+
+                // Update best_target_arrival if this stop is a target
+                if self.targets.iter().any(|(id, _)| *id == stop.id()) {
+                    self.update_best_target_arrival();
+                }
             }
         }
         marked
@@ -1117,6 +1183,8 @@ where
     async fn do_round(&mut self, round: u32) -> DoRoundResult {
         let mut marked_stops_total = 0usize;
 
+        // === INIT PHASE ===
+        let init_start = Instant::now();
         {
             while round as usize + 1 >= self.best_times_per_round.len() {
                 self.best_times_per_round.push(
@@ -1132,136 +1200,180 @@ where
                     self.timetable.routes().len()
                 ]));
             }
-            // Mark routes based on stops that were marked in the previous round.
-            {
-                let mut new_marked_routes = self.marked_routes[round as usize].borrow_mut();
-                for val in &mut (*new_marked_routes) {
-                    *val = TripStopTime::marked();
-                }
-                for (stop_id, stop_marked) in
-                    self.marked_stops[round as usize - 1].iter_mut().enumerate()
-                {
-                    if *stop_marked != StopMark::Marked {
-                        continue;
-                    }
-                    *stop_marked = StopMark::MarkedForTransfersOnly;
-                    Self::explore_routes_for_marked_stop(
-                        self.timetable,
-                        &mut *new_marked_routes,
-                        self.timetable.stop(stop_id),
-                        &self.best_times_per_round[round as usize - 1][stop_id]
-                            .as_ref()
-                            .unwrap()
-                            .final_time,
-                    );
-                }
+        }
+        let init_us = init_start.elapsed().as_micros() as u64;
+
+        // === RESET ROUTES PHASE ===
+        let reset_routes_start = Instant::now();
+        {
+            let mut new_marked_routes = self.marked_routes[round as usize].borrow_mut();
+            for val in &mut (*new_marked_routes) {
+                *val = TripStopTime::marked();
             }
+        }
+        let reset_routes_us = reset_routes_start.elapsed().as_micros() as u64;
 
-            let mut marked_stops_count = 0usize;
+        // === MARK ROUTES PHASE ===
+        let mark_routes_start = Instant::now();
+        let mut total_routes_checked = 0usize;
+        let mut total_trips_examined = 0usize;
+        {
+            let mut new_marked_routes = self.marked_routes[round as usize].borrow_mut();
+            for (stop_id, stop_marked) in
+                self.marked_stops[round as usize - 1].iter_mut().enumerate()
             {
-                let mut marked_routes: Vec<(usize, TripStopTime)> = self.marked_routes
-                    [round as usize]
-                    .borrow()
-                    .iter()
-                    .cloned()
-                    .enumerate()
-                    .collect();
-                // Sort the marked routes for deterministic ordering.
-                marked_routes.sort_by_key(|(_, trip_stop_time)| trip_stop_time.route_stop_seq);
-                // Drop mutability.
-                let marked_routes = marked_routes;
+                if *stop_marked != StopMark::Marked {
+                    continue;
+                }
+                *stop_marked = StopMark::MarkedForTransfersOnly;
+                let (routes_checked, trips_examined) = Self::explore_routes_for_marked_stop(
+                    self.timetable,
+                    &mut *new_marked_routes,
+                    self.timetable.stop(stop_id),
+                    &self.best_times_per_round[round as usize - 1][stop_id]
+                        .as_ref()
+                        .unwrap()
+                        .final_time,
+                );
+                total_routes_checked += routes_checked;
+                total_trips_examined += trips_examined;
+            }
+        }
+        let mark_routes_us = mark_routes_start.elapsed().as_micros() as u64;
 
-                for (route_id, departure) in marked_routes {
-                    if departure.trip_index == usize::MAX {
+        // === SCAN ROUTES PHASE ===
+        let scan_routes_start = Instant::now();
+        let mut marked_stops_count = 0usize;
+        let mut target_pruned_stops = 0usize;
+        {
+            let mut marked_routes: Vec<(usize, TripStopTime)> = self.marked_routes
+                [round as usize]
+                .borrow()
+                .iter()
+                .cloned()
+                .enumerate()
+                .collect();
+            // Sort the marked routes for deterministic ordering.
+            marked_routes.sort_by_key(|(_, trip_stop_time)| trip_stop_time.route_stop_seq);
+            // Drop mutability.
+            let marked_routes = marked_routes;
+
+            for (route_id, departure) in marked_routes {
+                if departure.trip_index == usize::MAX {
+                    continue;
+                }
+                let route = self.timetable.route(route_id);
+                let mut current_trip: Option<(Trip, RouteStop)> = None;
+                let mut found_first_stop = false;
+                let mut departure_stop_seq = 0usize;
+
+                for route_stop in route.route_stops(self.timetable) {
+                    if route_stop.id() == departure.route_stop(self.timetable).id() {
+                        found_first_stop = true;
+                    }
+                    if !found_first_stop {
+                        departure_stop_seq += 1;
                         continue;
                     }
-                    let route = self.timetable.route(route_id);
-                    let mut current_trip: Option<(Trip, RouteStop)> = None;
-                    let mut found_first_stop = false;
-                    let mut departure_stop_seq = 0usize;
-
-                    for route_stop in route.route_stops(self.timetable) {
-                        if route_stop.id() == departure.route_stop(self.timetable).id() {
-                            found_first_stop = true;
-                        }
-                        if !found_first_stop {
-                            departure_stop_seq += 1;
+                    if let Some((current_trip, current_trip_start)) = &mut current_trip {
+                        let departure_trip_stop_time =
+                            &current_trip.stop_times(self.timetable)[departure_stop_seq];
+                        let previous_step = if let Some(previous_step) = self
+                            .best_times_per_round[round as usize - 1]
+                            [departure.route_stop(self.timetable).id()]
+                        .as_ref()
+                        .map(|step| step.last_step.clone())
+                        {
+                            previous_step
+                        } else {
+                            error!(
+                                "No best time for stop {:?}",
+                                departure.route_stop(self.timetable)
+                            );
                             continue;
-                        }
-                        if let Some((current_trip, current_trip_start)) = &mut current_trip {
-                            let departure_trip_stop_time =
-                                &current_trip.stop_times(self.timetable)[departure_stop_seq];
-                            let previous_step = if let Some(previous_step) = self
-                                .best_times_per_round[round as usize - 1]
-                                [departure.route_stop(self.timetable).id()]
-                            .as_ref()
-                            .map(|step| step.last_step.clone())
-                            {
-                                previous_step
-                            } else {
-                                error!(
-                                    "No best time for stop {:?}",
-                                    departure.route_stop(self.timetable)
-                                );
-                                continue;
-                            };
-                            let to_stop = route_stop.stop(self.timetable);
-                            let arrival_at_stop = current_trip.stop_times(self.timetable)[route_stop.stop_seq()].arrival();
-                            if self.maybe_update_arrival_time_and_route(
-                                round,
-                                &InternalStepLocation::Stop(
-                                    current_trip_start.stop(self.timetable),
-                                ),
-                                departure_trip_stop_time.departure(),
-                                &InternalStepLocation::Stop(to_stop),
-                                arrival_at_stop,
-                                Some(current_trip.route(self.timetable)),
-                                Some(current_trip.clone()),
-                                previous_step,
-                            ) {
-                                marked_stops_count += 1;
+                        };
+                        let to_stop = route_stop.stop(self.timetable);
+                        let arrival_at_stop = current_trip.stop_times(self.timetable)[route_stop.stop_seq()].arrival();
 
-                                if let Some(trip) = self.earliest_trip_from(
-                                    departure.route_stop(self.timetable),
-                                    &self.best_times_per_round[round as usize - 1]
-                                        [departure.route_stop(self.timetable).id()]
-                                    .as_ref()
-                                    .unwrap()
-                                    .final_time,
-                                ) {
-                                    if trip.stop_times(self.timetable)[route_stop.stop_seq()]
-                                        .arrival()
-                                        < self.best_times_per_round[round as usize - 1]
-                                            [departure.route_stop(self.timetable).id()]
-                                        .as_ref()
-                                        .unwrap()
-                                        .final_time
-                                    {
-                                        *current_trip = trip;
-                                    }
-                                }
+                        // Target pruning: if we already have a better arrival at the destination,
+                        // skip remaining stops on this route since they can't improve the result.
+                        if let Some(best_target) = self.best_target_arrival {
+                            if arrival_at_stop >= best_target {
+                                // Count remaining stops that we're pruning
+                                let total_route_stops = route.route_stops(self.timetable).len();
+                                let remaining = total_route_stops.saturating_sub(route_stop.stop_seq() + 1);
+                                target_pruned_stops += remaining;
+                                break;
                             }
                         }
 
-                        if current_trip.is_none() {
-                            current_trip = self
-                                .earliest_trip_from(route_stop, &departure.arrival())
-                                .map(|trip| (trip, route_stop.clone()));
+                        if self.maybe_update_arrival_time_and_route(
+                            round,
+                            &InternalStepLocation::Stop(
+                                current_trip_start.stop(self.timetable),
+                            ),
+                            departure_trip_stop_time.departure(),
+                            &InternalStepLocation::Stop(to_stop),
+                            arrival_at_stop,
+                            Some(current_trip.route(self.timetable)),
+                            Some(current_trip.clone()),
+                            previous_step,
+                        ) {
+                            marked_stops_count += 1;
+
+                            if let Some(trip) = self.earliest_trip_from(
+                                departure.route_stop(self.timetable),
+                                &self.best_times_per_round[round as usize - 1]
+                                    [departure.route_stop(self.timetable).id()]
+                                .as_ref()
+                                .unwrap()
+                                .final_time,
+                            ) {
+                                if trip.stop_times(self.timetable)[route_stop.stop_seq()]
+                                    .arrival()
+                                    < self.best_times_per_round[round as usize - 1]
+                                        [departure.route_stop(self.timetable).id()]
+                                    .as_ref()
+                                    .unwrap()
+                                    .final_time
+                                {
+                                    *current_trip = trip;
+                                }
+                            }
                         }
+                    }
+
+                    if current_trip.is_none() {
+                        current_trip = self
+                            .earliest_trip_from(route_stop, &departure.arrival())
+                            .map(|trip| (trip, route_stop.clone()));
                     }
                 }
             }
-            marked_stops_total += marked_stops_count;
+        }
+        marked_stops_total += marked_stops_count;
+        let scan_routes_us = scan_routes_start.elapsed().as_micros() as u64;
 
-            if marked_stops_count == 0 {
-                return DoRoundResult {
-                    has_marked_stops: false,
-                    marked_stops: 0,
-                    marked_transfers: 0,
-                };
-            }
+        if marked_stops_count == 0 {
+            return DoRoundResult {
+                has_marked_stops: false,
+                marked_stops: 0,
+                marked_transfers: 0,
+                timings: DoRoundTimings {
+                    init_us,
+                    reset_routes_us,
+                    mark_routes_us,
+                    trips_examined: total_trips_examined,
+                    routes_checked: total_routes_checked,
+                    scan_routes_us,
+                    target_pruned_stops,
+                    transfers_us: 0,
+                },
+            };
         }
 
+        // === TRANSFERS PHASE ===
+        let transfers_start = Instant::now();
         let mut marked_transfers_count = 0usize;
         let marked_stops = self.marked_stops[round as usize].clone();
         for (stop_id, stop_marked) in marked_stops.iter().enumerate() {
@@ -1313,64 +1425,103 @@ where
                 }
             }
         }
+        let transfers_us = transfers_start.elapsed().as_micros() as u64;
 
         DoRoundResult {
             has_marked_stops: marked_stops_total > 0 || marked_transfers_count > 0,
             marked_stops: marked_stops_total,
             marked_transfers: marked_transfers_count,
+            timings: DoRoundTimings {
+                init_us,
+                reset_routes_us,
+                mark_routes_us,
+                trips_examined: total_trips_examined,
+                routes_checked: total_routes_checked,
+                scan_routes_us,
+                target_pruned_stops,
+                transfers_us,
+            },
         }
     }
 
+    /// Returns (routes_checked, trips_examined)
     fn explore_routes_for_marked_stop(
         timetable: &'a T,
         marked_routes: &mut [TripStopTime],
         marked_stop: &Stop,
         not_before: &Time,
-    ) {
+    ) -> (usize, usize) {
+        let mut routes_checked = 0usize;
+        let mut trips_examined = 0usize;
+
         for stop_route in marked_stop.stop_routes(timetable) {
             let route = stop_route.route(timetable);
+            routes_checked += 1;
+
+            let trips = route.route_trips(timetable);
+            if trips.is_empty() {
+                continue;
+            }
+
+            let stop_seq = stop_route.stop_seq();
+
             if marked_routes[route.id()].trip_index == usize::MAX {
-                for trip in route.route_trips(timetable) {
-                    let trip_stop_time = &trip.stop_times(timetable)[stop_route.stop_seq()];
-                    if &trip_stop_time.departure() < &not_before {
+                // Binary search to find first trip departing at or after not_before
+                let result = trips.binary_search_by(|trip| {
+                    trips_examined += 1;
+                    let departure = trip.stop_times(timetable)[stop_seq].departure();
+                    if departure < *not_before {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
+                    }
+                });
+
+                // binary_search returns Err(pos) where pos is the insertion point
+                let start_idx = match result {
+                    Ok(idx) => idx,
+                    Err(idx) => idx,
+                };
+
+                // Check from start_idx onwards for the first valid trip
+                for trip in trips.iter().skip(start_idx) {
+                    trips_examined += 1;
+                    let trip_stop_time = &trip.stop_times(timetable)[stop_seq];
+                    if trip_stop_time.departure() < *not_before {
                         continue;
                     }
 
-                    // The clause after the && here is included for determinism. It specifies that we will prefer getting onto a vehicle later rather than earlier if we can do so at multiple locations.
+                    // The clause after the && here is included for determinism.
                     if trip_stop_time.departure() < marked_routes[route.id()].departure()
                         || (trip_stop_time.departure() == marked_routes[route.id()].departure()
                             && trip_stop_time.route_stop_seq
                                 > marked_routes[route.id()].route_stop_seq)
                     {
                         marked_routes[route.id()] = *trip_stop_time;
-                        // Any trips after this one do not need to be examined.
                         break;
                     }
                 }
             } else {
-                for trip in route.route_trips(timetable)
-                    [0..=(marked_routes[route.id()].trip_index - route.first_route_trip)]
-                    .iter()
-                    .rev()
-                {
-                    let trip_stop_time = &trip.stop_times(timetable)[stop_route.stop_seq()];
-                    if &trip_stop_time.departure() < &not_before {
-                        // We are iterating in reverse, so nothing "after" this (before, temporally) needs to be examined.
+                // Already have a candidate - search backwards from current best
+                let max_idx = marked_routes[route.id()].trip_index - route.first_route_trip;
+                for trip in trips[0..=max_idx].iter().rev() {
+                    trips_examined += 1;
+                    let trip_stop_time = &trip.stop_times(timetable)[stop_seq];
+                    if trip_stop_time.departure() < *not_before {
                         break;
                     }
 
-                    // The clause after the && here is included for determinism. It specifies that we will prefer getting onto a vehicle later rather than earlier if we can do so at multiple locations.
                     if trip_stop_time.departure() < marked_routes[route.id()].departure()
                         || (trip_stop_time.departure() == marked_routes[route.id()].departure()
                             && trip_stop_time.route_stop_seq
                                 > marked_routes[route.id()].route_stop_seq)
                     {
                         marked_routes[route.id()] = *trip_stop_time;
-                        // We are iterating in reverse, so we can't break here.
                     }
                 }
             }
         }
+        (routes_checked, trips_examined)
     }
 
     pub async fn route(&mut self) -> Vec<RoundStats> {
@@ -1400,6 +1551,16 @@ where
                 marked_stops: result.marked_stops,
                 marked_transfers: result.marked_transfers,
                 duration_us: round_duration.as_micros() as u64,
+                timings: Some(RoundTimings {
+                    init_us: result.timings.init_us,
+                    reset_routes_us: result.timings.reset_routes_us,
+                    mark_routes_us: result.timings.mark_routes_us,
+                    trips_examined: result.timings.trips_examined,
+                    routes_checked: result.timings.routes_checked,
+                    scan_routes_us: result.timings.scan_routes_us,
+                    target_pruned_stops: result.timings.target_pruned_stops,
+                    transfers_us: result.timings.transfers_us,
+                }),
             });
 
             has_marked_stops = result.has_marked_stops;

@@ -53,6 +53,7 @@ async fn execute_request<'a, T: solari::timetable::Timetable<'a>>(
             request.use_valhalla,
             request.include_intermediate_stops,
             request.search_until_end_of_day,
+            request.allow_transfer_only_endpoints,
         )
         .await)
 }

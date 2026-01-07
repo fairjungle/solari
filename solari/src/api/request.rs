@@ -93,6 +93,11 @@ pub struct SolariRequest {
     /// When true, returns at least num_itineraries but continues until no more trips today
     #[serde(default)]
     pub search_until_end_of_day: bool,
+    /// Whether to allow transfer-only stops (e.g., metro stations) for departure and arrival
+    /// When false (default), only mainline train stations are considered for start/end points
+    /// Transfer-only stops are always usable for intermediate transfers regardless of this setting
+    #[serde(default)]
+    pub allow_transfer_only_endpoints: bool,
 }
 
 impl SolariRequest {

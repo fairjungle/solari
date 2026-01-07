@@ -82,6 +82,7 @@ async fn test_golden<'a>(
             true,  // use_valhalla
             false, // include_intermediate_stops
             false, // search_until_end_of_day
+            false, // allow_transfer_only_endpoints
         )
         .await;
 
@@ -227,6 +228,7 @@ pub async fn expand_test_suite(goldens_dir: PathBuf) -> anyhow::Result<()> {
                 true,  // use_valhalla
                 false, // include_intermediate_stops
                 false, // search_until_end_of_day
+                false, // allow_transfer_only_endpoints
             )
             .await;
 

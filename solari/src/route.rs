@@ -77,14 +77,15 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
         location: LatLng,
         max_stops: Option<usize>,
         max_distance: Option<f64>,
+        allow_transfer_only: bool,
     ) -> Vec<&'a Stop> {
         let mut stops: Vec<&'a Stop> = vec![];
         assert!(max_stops.is_some() || max_distance.is_some());
         let mut valid_count = 0;
-        // Query more candidates than needed since we filter out transfer-only stops.
+        // Query more candidates than needed since we may filter out transfer-only stops.
         // In dense urban areas with metro/bus (transfer-only), we may need to skip
         // thousands of stops before finding mainline train stations.
-        let query_limit = 10000;
+        let query_limit = if allow_transfer_only { 1000 } else { 10000 };
         let candidates = self
             .timetable
             .nearest_stops(location.lat.deg(), location.lng.deg(), query_limit);
@@ -95,10 +96,10 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
             .unwrap_or(Self::MIN_DISTANCE);
 
         for (stop, dist) in candidates.iter() {
-            // Skip transfer-only stops (they're usable for routing but not as start/end points)
             let actual_stop = self.timetable.stop(stop.id());
 
-            if actual_stop.is_transfer_only() {
+            // Skip transfer-only stops unless explicitly allowed
+            if !allow_transfer_only && actual_stop.is_transfer_only() {
                 continue;
             }
 
@@ -131,17 +132,20 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
         use_valhalla: bool,
         include_intermediate_stops: bool,
         search_until_end_of_day: bool,
+        allow_transfer_only_endpoints: bool,
     ) -> SolariResponse {
         let start_stops = self.nearest_stops(
             start_location,
             max_candidate_stops_each_side,
             max_distance_meters,
+            allow_transfer_only_endpoints,
         );
 
         let target_stops = self.nearest_stops(
             target_location,
             max_candidate_stops_each_side,
             max_distance_meters,
+            allow_transfer_only_endpoints,
         );
 
         let target_costs: Vec<(usize, u32)> = target_stops

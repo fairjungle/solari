@@ -67,6 +67,7 @@ pub async fn fix_golden_test_cases(goldens_dir: PathBuf) -> Result<()> {
                             true,  // use_valhalla
                             false, // include_intermediate_stops
                             false, // search_until_end_of_day
+                            false, // allow_transfer_only_endpoints
                         )
                         .await;
 

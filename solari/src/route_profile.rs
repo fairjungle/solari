@@ -325,10 +325,9 @@ impl<'a, T: Timetable<'a>> ProfileRouterContext<'a, T> {
         departure_events.dedup_by(|a, b| a.0 == b.0 && a.2.epoch_seconds() == b.2.epoch_seconds());
 
         debug!(
-            "Profile RAPTOR init: {} departure events in range [{}, {}]",
+            "Profile RAPTOR init: {} departure events from {} origin stops",
             departure_events.len(),
-            t_start.epoch_seconds(),
-            t_end.epoch_seconds()
+            self.origin_stops.len()
         );
 
         // Create breakpoints for each departure event
@@ -426,12 +425,18 @@ impl<'a, T: Timetable<'a>> ProfileRouterContext<'a, T> {
         let prev_round = (round - 1) as usize;
         let mut marked_routes = self.marked_routes.borrow_mut();
 
+        let mut stops_with_breakpoints = 0;
+        let mut total_breakpoints = 0;
+        let mut routes_marked = 0;
+
         for stop_id in 0..self.timetable.stop_count() {
             // Check if this stop has any breakpoints from the previous round
             if self.profiles[prev_round][stop_id].is_empty() {
                 continue;
             }
 
+            stops_with_breakpoints += 1;
+            total_breakpoints += self.profiles[prev_round][stop_id].len();
             let stop = self.timetable.stop(stop_id);
 
             // Mark all routes serving this stop
@@ -448,16 +453,21 @@ impl<'a, T: Timetable<'a>> ProfileRouterContext<'a, T> {
                     marked_routes[route_id] = Some(MarkedRouteInfo {
                         first_marked_stop_seq: stop_seq,
                     });
+                    routes_marked += 1;
                 }
             }
         }
+
+        debug!(
+            "Round {}: mark_routes_from_stops - {} stops with {} breakpoints, {} routes marked",
+            round, stops_with_breakpoints, total_breakpoints, routes_marked
+        );
     }
 
     /// Scans all marked routes and updates arrival profiles.
     fn scan_routes(&mut self, round: u32) -> bool {
         let mut any_improvements = false;
         let prev_round = (round - 1) as usize;
-        let (_, t_end) = self.time_range;
 
         // Collect route IDs to scan
         let route_ids: Vec<usize> = self
@@ -467,6 +477,10 @@ impl<'a, T: Timetable<'a>> ProfileRouterContext<'a, T> {
             .enumerate()
             .filter_map(|(id, info)| info.as_ref().map(|_| id))
             .collect();
+
+        let mut routes_scanned = 0;
+        let mut trips_found = 0;
+        let mut boarding_attempts = 0;
 
         for route_id in route_ids {
             let route = self.timetable.route(route_id);
@@ -484,6 +498,7 @@ impl<'a, T: Timetable<'a>> ProfileRouterContext<'a, T> {
 
             // Active trips: (origin_departure_time, trip, boarding_stop_seq, previous_step)
             let mut active_trips: Vec<(Time, Trip, usize, usize)> = Vec::new();
+            routes_scanned += 1;
 
             // Scan the route from the first marked stop
             for (stop_seq, route_stop) in route_stops.iter().enumerate() {
@@ -532,13 +547,11 @@ impl<'a, T: Timetable<'a>> ProfileRouterContext<'a, T> {
                 // BOARD: For each breakpoint at this stop from previous round,
                 // find the earliest trip we can board
                 for bp in self.profiles[prev_round][stop_id].iter() {
-                    // Skip if arrival is past the query range
-                    if bp.arrival_time.epoch_seconds() > t_end.epoch_seconds() {
-                        continue;
-                    }
+                    boarding_attempts += 1;
 
                     // Find earliest trip departing after bp.arrival_time
                     if let Some(trip) = self.find_earliest_trip(route_trips, route_stop, &bp.arrival_time) {
+                        trips_found += 1;
                         // Check if this improves any active trip for this origin departure
                         let dominated = active_trips.iter().any(|(dep, _, _, _)| {
                             dep.epoch_seconds() <= bp.departure_time.epoch_seconds()
@@ -552,6 +565,11 @@ impl<'a, T: Timetable<'a>> ProfileRouterContext<'a, T> {
                 }
             }
         }
+
+        debug!(
+            "Round {}: scan_routes - {} routes scanned, {} boarding attempts, {} trips found, improvements={}",
+            round, routes_scanned, boarding_attempts, trips_found, any_improvements
+        );
 
         any_improvements
     }

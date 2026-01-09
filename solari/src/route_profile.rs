@@ -96,26 +96,23 @@ impl ArrivalProfile {
             .find(|bp| bp.departure_time.epoch_seconds() <= dep_time.epoch_seconds())
     }
 
-    /// Attempts to add a breakpoint to the profile.
+    /// Checks if a breakpoint would be added without actually adding it.
     ///
-    /// A breakpoint is only added if it **improves** the function, i.e.,
-    /// if it's not dominated by any existing breakpoint.
-    ///
-    /// Returns `true` if the breakpoint was added.
-    pub fn try_add(&mut self, new_bp: ProfileBreakpoint) -> bool {
+    /// Returns `true` if the breakpoint is not dominated.
+    #[inline]
+    pub fn would_add(&self, new_bp: &ProfileBreakpoint) -> bool {
         // Check if new_bp is dominated by any existing breakpoint.
-        // In a profile where later departure is better and earlier arrival is better:
-        // A breakpoint (d1, a1) dominates (d2, a2) if:
-        //   d1 >= d2 (can depart later or same) AND a1 <= a2 (arrives earlier or same)
-        let dominated = self.breakpoints.iter().any(|existing| {
+        !self.breakpoints.iter().any(|existing| {
             existing.departure_time.epoch_seconds() >= new_bp.departure_time.epoch_seconds()
                 && existing.arrival_time.epoch_seconds() <= new_bp.arrival_time.epoch_seconds()
-        });
+        })
+    }
 
-        if dominated {
-            return false;
-        }
-
+    /// Forces adding a breakpoint that is known not to be dominated.
+    ///
+    /// SAFETY: Caller must have called `would_add` first and it returned true.
+    #[inline]
+    pub fn force_add(&mut self, new_bp: ProfileBreakpoint) {
         // Remove any breakpoints dominated by the new one.
         self.breakpoints.retain(|existing| {
             !(new_bp.departure_time.epoch_seconds() >= existing.departure_time.epoch_seconds()
@@ -129,7 +126,19 @@ impl ArrivalProfile {
             .position(|bp| bp.departure_time.epoch_seconds() < new_bp.departure_time.epoch_seconds())
             .unwrap_or(self.breakpoints.len());
         self.breakpoints.insert(pos, new_bp);
+    }
 
+    /// Attempts to add a breakpoint to the profile.
+    ///
+    /// A breakpoint is only added if it **improves** the function, i.e.,
+    /// if it's not dominated by any existing breakpoint.
+    ///
+    /// Returns `true` if the breakpoint was added.
+    pub fn try_add(&mut self, new_bp: ProfileBreakpoint) -> bool {
+        if !self.would_add(&new_bp) {
+            return false;
+        }
+        self.force_add(new_bp);
         true
     }
 
@@ -513,24 +522,27 @@ impl<'a, T: Timetable<'a>> ProfileRouterContext<'a, T> {
                     let trip_stop_times = trip.stop_times(self.timetable);
                     let arrival_time = trip_stop_times[stop_seq].arrival();
 
-                    // Create step log entry
-                    let step_idx = self.step_log.len();
-                    let boarding_stop = &route_stops[*boarding_seq];
-                    self.step_log.push(ProfileInternalStep {
-                        previous_step: *prev_step,
-                        round,
-                        from: ProfileStepLocation::Stop(boarding_stop.stop(self.timetable)),
-                        to: ProfileStepLocation::Stop(route_stop.stop(self.timetable)),
-                        route: Some(route.clone()),
-                        trip: Some(trip.clone()),
-                        departure: trip_stop_times[*boarding_seq].departure(),
-                        arrival: arrival_time,
-                        origin_departure: *origin_dep,
-                    });
+                    // Check if this breakpoint would be added before creating step log entry
+                    // This avoids wasting allocations for dominated breakpoints
+                    let temp_bp = ProfileBreakpoint::new(*origin_dep, arrival_time, 0);
+                    if self.profiles[round as usize][stop_id].would_add(&temp_bp) {
+                        // Create step log entry only if the breakpoint will be added
+                        let step_idx = self.step_log.len();
+                        let boarding_stop = &route_stops[*boarding_seq];
+                        self.step_log.push(ProfileInternalStep {
+                            previous_step: *prev_step,
+                            round,
+                            from: ProfileStepLocation::Stop(boarding_stop.stop(self.timetable)),
+                            to: ProfileStepLocation::Stop(route_stop.stop(self.timetable)),
+                            route: Some(route.clone()),
+                            trip: Some(trip.clone()),
+                            departure: trip_stop_times[*boarding_seq].departure(),
+                            arrival: arrival_time,
+                            origin_departure: *origin_dep,
+                        });
 
-                    let bp = ProfileBreakpoint::new(*origin_dep, arrival_time, step_idx);
-
-                    if self.profiles[round as usize][stop_id].try_add(bp) {
+                        let bp = ProfileBreakpoint::new(*origin_dep, arrival_time, step_idx);
+                        self.profiles[round as usize][stop_id].force_add(bp);
                         self.marked_stops[stop_id] = true;
                         any_improvements = true;
                         trace!(
@@ -622,34 +634,36 @@ impl<'a, T: Timetable<'a>> ProfileRouterContext<'a, T> {
                 let to_stop = transfer.to(self.timetable);
                 let transfer_time = transfer.time_seconds();
 
+                // Ensure profile for next round exists
+                while self.profiles.len() <= (round + 1) as usize {
+                    let prev = self.profiles.last().cloned().unwrap_or_else(|| {
+                        vec![ArrivalProfile::new(); self.timetable.stop_count()]
+                    });
+                    self.profiles.push(prev);
+                }
+
                 for bp in &breakpoints {
                     let new_arrival = bp.arrival_time.plus_seconds(transfer_time);
 
-                    // Create step log entry
-                    let step_idx = self.step_log.len();
-                    self.step_log.push(ProfileInternalStep {
-                        previous_step: bp.journey_ref,
-                        round,
-                        from: ProfileStepLocation::Stop(stop),
-                        to: ProfileStepLocation::Stop(to_stop),
-                        route: None,
-                        trip: None,
-                        departure: bp.arrival_time,
-                        arrival: new_arrival,
-                        origin_departure: bp.departure_time,
-                    });
-
-                    let new_bp = ProfileBreakpoint::new(bp.departure_time, new_arrival, step_idx);
-
-                    // Add to the NEXT round (transfers lead to a new round)
-                    while self.profiles.len() <= (round + 1) as usize {
-                        let prev = self.profiles.last().cloned().unwrap_or_else(|| {
-                            vec![ArrivalProfile::new(); self.timetable.stop_count()]
+                    // Check if this breakpoint would be added before creating step log entry
+                    let temp_bp = ProfileBreakpoint::new(bp.departure_time, new_arrival, 0);
+                    if self.profiles[(round + 1) as usize][to_stop.id()].would_add(&temp_bp) {
+                        // Create step log entry only if the breakpoint will be added
+                        let step_idx = self.step_log.len();
+                        self.step_log.push(ProfileInternalStep {
+                            previous_step: bp.journey_ref,
+                            round,
+                            from: ProfileStepLocation::Stop(stop),
+                            to: ProfileStepLocation::Stop(to_stop),
+                            route: None,
+                            trip: None,
+                            departure: bp.arrival_time,
+                            arrival: new_arrival,
+                            origin_departure: bp.departure_time,
                         });
-                        self.profiles.push(prev);
-                    }
 
-                    if self.profiles[(round + 1) as usize][to_stop.id()].try_add(new_bp) {
+                        let new_bp = ProfileBreakpoint::new(bp.departure_time, new_arrival, step_idx);
+                        self.profiles[(round + 1) as usize][to_stop.id()].force_add(new_bp);
                         any_improvements = true;
                         trace!(
                             "Round {}: Transfer to stop {} improved, dep={}, arr={}",

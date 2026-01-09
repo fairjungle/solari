@@ -12,7 +12,7 @@ use solari::{
     route::Router,
     timetable::{mmap::MmapTimetable, Time},
 };
-use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 #[macro_use]
 extern crate rocket;
@@ -143,7 +143,12 @@ enum Commands {
 
 fn main() {
     // Configure tracing to output to stderr so stdout is clean for JSON output
+    // Respects RUST_LOG env var (defaults to info if not set)
+    let env_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info"));
+
     tracing_subscriber::registry()
+        .with(env_filter)
         .with(fmt::layer().with_writer(std::io::stderr))
         .init();
 

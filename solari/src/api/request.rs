@@ -122,3 +122,29 @@ fn default_num_itineraries() -> usize {
 fn default_max_distance() -> f64 {
     1500.0
 }
+
+/// Request for profile routing (range of departure times).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SolariProfileRequest {
+    pub from: LatLng,
+    pub to: LatLng,
+
+    /// Start of departure time window (earliest allowed departure).
+    #[serde(
+        serialize_with = "time::serde::timestamp::milliseconds::serialize",
+        deserialize_with = "time::serde::timestamp::milliseconds::deserialize"
+    )]
+    pub depart_after: OffsetDateTime,
+
+    /// End of departure time window (latest allowed departure).
+    #[serde(
+        serialize_with = "time::serde::timestamp::milliseconds::serialize",
+        deserialize_with = "time::serde::timestamp::milliseconds::deserialize"
+    )]
+    pub depart_before: OffsetDateTime,
+
+    #[serde(default)]
+    pub transfer_mode: TransferMode,
+    #[serde(default)]
+    pub max_transfers: TransferQuantity,
+}

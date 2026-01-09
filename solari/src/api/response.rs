@@ -91,3 +91,13 @@ pub struct SolariResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stats: Option<SearchStats>,
 }
+
+/// Response for profile routing (range of departure times).
+/// Returns all Pareto-optimal journeys across the time range.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct SolariProfileResponse {
+    pub status: ResponseStatus,
+    /// All Pareto-optimal itineraries in the departure time range.
+    /// Sorted by departure time (descending) then arrival time (ascending).
+    pub itineraries: Vec<SolariItinerary>,
+}

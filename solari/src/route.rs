@@ -19,9 +19,10 @@ use tracing::{error, info, trace};
 
 use crate::{
     api::{
-        response::{ItineraryStats, ResponseStatus, RoundStats, RoundTimings, SearchStats, SolariResponse},
+        response::{ItineraryStats, ResponseStatus, RoundStats, RoundTimings, SearchStats, SolariProfileResponse, SolariResponse},
         SolariItinerary, SolariLeg,
     },
+    route_profile::{ProfileResult, ProfileRouterContext, ProfileStepLocation},
     spatial::FAKE_WALK_SPEED_SECONDS_PER_METER,
     timetable::TripStopTime,
 };
@@ -325,6 +326,242 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
                 prefetch_duration_us: self.timetable.prefetch_duration_us(),
             }),
         }
+    }
+
+    /// Profile routing: find all Pareto-optimal journeys in a departure time window.
+    ///
+    /// This implements the RAPTOR Profile algorithm which computes optimal
+    /// journeys for a range of departure times instead of a single time.
+    pub async fn route_profile(
+        &'a self,
+        depart_after: Time,
+        depart_before: Time,
+        start_location: LatLng,
+        target_location: LatLng,
+        max_distance_meters: Option<f64>,
+        max_candidate_stops_each_side: Option<usize>,
+        max_transfers: Option<usize>,
+    ) -> SolariProfileResponse {
+        // For profile routing, we default to not allowing transfer-only stops
+        let allow_transfer_only = false;
+
+        let start_stops = self.nearest_stops(
+            start_location,
+            max_candidate_stops_each_side,
+            max_distance_meters,
+            allow_transfer_only,
+        );
+        let target_stops = self.nearest_stops(
+            target_location,
+            max_candidate_stops_each_side,
+            max_distance_meters,
+            allow_transfer_only,
+        );
+
+        if start_stops.is_empty() || target_stops.is_empty() {
+            return SolariProfileResponse {
+                status: ResponseStatus::NoRouteFound,
+                itineraries: vec![],
+            };
+        }
+
+        // Calculate walking costs
+        let origin_costs: Vec<(usize, u32)> = start_stops
+            .iter()
+            .map(|stop| {
+                (
+                    stop.id(),
+                    (FAKE_WALK_SPEED_SECONDS_PER_METER
+                        * stop.location().distance(&start_location).rad()
+                        * EARTH_RADIUS_APPROX) as u32,
+                )
+            })
+            .collect();
+
+        let target_costs: Vec<(usize, u32)> = target_stops
+            .iter()
+            .map(|stop| {
+                (
+                    stop.id(),
+                    (FAKE_WALK_SPEED_SECONDS_PER_METER
+                        * stop.location().distance(&target_location).rad()
+                        * EARTH_RADIUS_APPROX) as u32,
+                )
+            })
+            .collect();
+
+        // Create profile router context
+        let mut context = ProfileRouterContext::new(
+            &self.timetable,
+            origin_costs,
+            target_costs.clone(),
+            max_transfers,
+            (depart_after, depart_before),
+        );
+
+        // Run the profile RAPTOR algorithm
+        context.route_profile(start_location);
+
+        // Extract results
+        let results = context.extract_results();
+
+        if results.is_empty() {
+            return SolariProfileResponse {
+                status: ResponseStatus::NoRouteFound,
+                itineraries: vec![],
+            };
+        }
+
+        // Convert results to itineraries
+        let itineraries: Vec<SolariItinerary> = results
+            .iter()
+            .filter_map(|result| {
+                self.unwind_profile_itinerary(
+                    &context,
+                    result,
+                    &target_costs,
+                    start_location,
+                    target_location,
+                )
+            })
+            .collect();
+
+        SolariProfileResponse {
+            status: ResponseStatus::Ok,
+            itineraries,
+        }
+    }
+
+    /// Reconstructs a full itinerary from a profile RAPTOR result.
+    fn unwind_profile_itinerary(
+        &'a self,
+        context: &ProfileRouterContext<'a, T>,
+        result: &ProfileResult,
+        _target_costs: &[(usize, u32)],
+        start_location: LatLng,
+        target_location: LatLng,
+    ) -> Option<SolariItinerary> {
+        let step_log = context.step_log();
+        let mut legs: Vec<SolariLeg> = Vec::new();
+
+        // Walk backwards through the step log
+        let mut step_cursor = result.journey_ref;
+
+        while step_cursor != 0 {
+            let step = &step_log[step_cursor];
+
+            let (from_stop, from_location) = match &step.from {
+                ProfileStepLocation::Stop(stop) => {
+                    let loc = stop.location();
+                    (
+                        stop.metadata(context.timetable()).name.clone(),
+                        [loc.lat.deg(), loc.lng.deg()],
+                    )
+                }
+                ProfileStepLocation::Location(loc) => (None, [loc.lat.deg(), loc.lng.deg()]),
+            };
+
+            let (to_stop, to_location) = match &step.to {
+                ProfileStepLocation::Stop(stop) => {
+                    let loc = stop.location();
+                    (
+                        stop.metadata(context.timetable()).name.clone(),
+                        [loc.lat.deg(), loc.lng.deg()],
+                    )
+                }
+                ProfileStepLocation::Location(loc) => (None, [loc.lat.deg(), loc.lng.deg()]),
+            };
+
+            if step.route.is_some() {
+                // Transit leg
+                let trip = step.trip.as_ref().unwrap();
+                let trip_meta = trip.metadata(context.timetable());
+
+                legs.push(SolariLeg::Transit {
+                    start_time: crate::api::DateTime(OffsetDateTime::from_unix_timestamp(
+                        step.departure.epoch_seconds() as i64,
+                    )
+                    .expect("Invalid Unix timestamp")),
+                    end_time: crate::api::DateTime(OffsetDateTime::from_unix_timestamp(
+                        step.arrival.epoch_seconds() as i64,
+                    )
+                    .expect("Invalid Unix timestamp")),
+                    start_location: crate::api::LatLng {
+                        lat: from_location[0],
+                        lon: from_location[1],
+                        stop: from_stop,
+                    },
+                    end_location: crate::api::LatLng {
+                        lat: to_location[0],
+                        lon: to_location[1],
+                        stop: to_stop,
+                    },
+                    transit_route: trip_meta.route_name.clone(),
+                    transit_agency: trip_meta.agency_name.clone(),
+                    route_shape: None, // TODO: Add shape clipping
+                    stops: None,
+                    intermediate_stops: None,
+                });
+            } else if step.round > 0 {
+                // Transfer leg (not the initial walk)
+                legs.push(SolariLeg::Transfer {
+                    start_time: crate::api::DateTime(OffsetDateTime::from_unix_timestamp(
+                        step.departure.epoch_seconds() as i64,
+                    )
+                    .expect("Invalid Unix timestamp")),
+                    end_time: crate::api::DateTime(OffsetDateTime::from_unix_timestamp(
+                        step.arrival.epoch_seconds() as i64,
+                    )
+                    .expect("Invalid Unix timestamp")),
+                    start_location: crate::api::LatLng {
+                        lat: from_location[0],
+                        lon: from_location[1],
+                        stop: from_stop,
+                    },
+                    end_location: crate::api::LatLng {
+                        lat: to_location[0],
+                        lon: to_location[1],
+                        stop: to_stop,
+                    },
+                    route_shape: None, // TODO: Add transfer path from transfer graph
+                });
+            }
+            // Skip the initial walk from origin (round 0) - it's implicit
+
+            step_cursor = step.previous_step;
+        }
+
+        // Reverse to get chronological order
+        legs.reverse();
+
+        if legs.is_empty() {
+            return None;
+        }
+
+        let duration_seconds = (result.arrival_time.epoch_seconds() - result.departure_time.epoch_seconds()) as i64;
+
+        Some(SolariItinerary {
+            start_location: crate::api::LatLng {
+                lat: start_location.lat.deg(),
+                lon: start_location.lng.deg(),
+                stop: None,
+            },
+            end_location: crate::api::LatLng {
+                lat: target_location.lat.deg(),
+                lon: target_location.lng.deg(),
+                stop: None,
+            },
+            start_time: crate::api::DateTime(OffsetDateTime::from_unix_timestamp(
+                result.departure_time.epoch_seconds() as i64,
+            )
+            .expect("Invalid Unix timestamp")),
+            end_time: crate::api::DateTime(OffsetDateTime::from_unix_timestamp(
+                result.arrival_time.epoch_seconds() as i64,
+            )
+            .expect("Invalid Unix timestamp")),
+            duration_seconds,
+            legs,
+        })
     }
 
     fn unwind_itinerary(

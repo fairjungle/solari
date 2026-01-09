@@ -5,7 +5,10 @@ use rocket::serde::json::{serde_json, Json};
 use rocket::State;
 use s2::latlng::LatLng;
 use solari::{
-    api::{request::SolariRequest, response::SolariResponse},
+    api::{
+        request::{SolariProfileRequest, SolariRequest},
+        response::{SolariProfileResponse, SolariResponse},
+    },
     route::Router,
     timetable::{mmap::MmapTimetable, Time},
 };
@@ -56,6 +59,32 @@ async fn execute_request<'a, T: solari::timetable::Timetable<'a>>(
             request.allow_transfer_only_endpoints,
         )
         .await)
+}
+
+/// Profile routing endpoint: find all Pareto-optimal journeys in a time range.
+#[post("/v1/plan-range", data = "<request>")]
+async fn plan_range(
+    request: Json<SolariProfileRequest>,
+    router: &State<Router<'_, MmapTimetable<'_>>>,
+) -> Json<SolariProfileResponse> {
+    let from = LatLng::from_degrees(request.0.from.lat, request.0.from.lon);
+    let to = LatLng::from_degrees(request.0.to.lat, request.0.to.lon);
+
+    let max_transfers = usize::min(5, request.0.max_transfers.0);
+
+    return Json(
+        router
+            .route_profile(
+                Time::from_epoch_seconds(request.0.depart_after.unix_timestamp() as u32),
+                Time::from_epoch_seconds(request.0.depart_before.unix_timestamp() as u32),
+                from,
+                to,
+                Some(1500f64),
+                Some(1000),
+                Some(max_transfers),
+            )
+            .await,
+    );
 }
 
 #[derive(Parser)]
@@ -201,7 +230,7 @@ fn run_server(base_path: PathBuf, valhalla_tile_path: Option<PathBuf>, port: Opt
         let _ = rocket::build()
             .manage(router)
             .configure(rocket::Config::figment().merge(("port", port.unwrap_or(8000))))
-            .mount("/", routes![plan])
+            .mount("/", routes![plan, plan_range])
             .launch()
             .await;
     });

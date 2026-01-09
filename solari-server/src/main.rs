@@ -66,17 +66,22 @@ async fn execute_request<'a, T: solari::timetable::Timetable<'a>>(
 async fn plan_range(
     request: Json<SolariProfileRequest>,
     router: &State<Router<'_, MmapTimetable<'_>>>,
-) -> Json<SolariProfileResponse> {
+) -> Result<Json<SolariProfileResponse>, rocket::http::Status> {
     let from = LatLng::from_degrees(request.0.from.lat, request.0.from.lon);
     let to = LatLng::from_degrees(request.0.to.lat, request.0.to.lon);
 
+    let depart_after = request.0.get_depart_after()
+        .ok_or(rocket::http::Status::BadRequest)?;
+    let depart_before = request.0.get_depart_before()
+        .ok_or(rocket::http::Status::BadRequest)?;
+
     let max_transfers = usize::min(5, request.0.max_transfers.0);
 
-    return Json(
+    Ok(Json(
         router
             .route_profile(
-                Time::from_epoch_seconds(request.0.depart_after.unix_timestamp() as u32),
-                Time::from_epoch_seconds(request.0.depart_before.unix_timestamp() as u32),
+                Time::from_epoch_seconds(depart_after.unix_timestamp() as u32),
+                Time::from_epoch_seconds(depart_before.unix_timestamp() as u32),
                 from,
                 to,
                 Some(1500f64),
@@ -84,7 +89,7 @@ async fn plan_range(
                 Some(max_transfers),
             )
             .await,
-    );
+    ))
 }
 
 #[derive(Parser)]
@@ -124,6 +129,16 @@ enum Commands {
         #[arg(long)]
         request: String,
     },
+    /// Execute a range/profile routing query and print result to stdout
+    QueryRange {
+        #[arg(long)]
+        base_path: PathBuf,
+        #[arg(long)]
+        valhalla_tile_path: Option<PathBuf>,
+        /// JSON request (SolariProfileRequest format)
+        #[arg(long)]
+        request: String,
+    },
 }
 
 fn main() {
@@ -144,6 +159,14 @@ fn main() {
             // CLI query mode
             run_query(base_path, valhalla_tile_path, request);
         }
+        Some(Commands::QueryRange {
+            base_path,
+            valhalla_tile_path,
+            request,
+        }) => {
+            // CLI range query mode
+            run_query_range(base_path, valhalla_tile_path, request);
+        }
         Some(Commands::Serve {
             base_path,
             valhalla_tile_path,
@@ -161,6 +184,7 @@ fn main() {
                 eprintln!("Usage: solari-server --base-path <PATH>");
                 eprintln!("       solari-server serve --base-path <PATH>");
                 eprintln!("       solari-server query --base-path <PATH> --request '<JSON>'");
+                eprintln!("       solari-server query-range --base-path <PATH> --request '<JSON>'");
                 std::process::exit(1);
             }
         }
@@ -207,6 +231,86 @@ fn run_query(base_path: PathBuf, valhalla_tile_path: Option<PathBuf>, request_js
             std::process::exit(1);
         }
     };
+
+    // Print response as JSON
+    match serde_json::to_string_pretty(&response) {
+        Ok(json) => println!("{}", json),
+        Err(e) => {
+            eprintln!("Error serializing response: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_query_range(base_path: PathBuf, valhalla_tile_path: Option<PathBuf>, request_json: String) {
+    // Parse the request
+    let request: SolariProfileRequest = match serde_json::from_str(&request_json) {
+        Ok(req) => req,
+        Err(e) => {
+            eprintln!("Error parsing request JSON: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    let depart_after = match request.get_depart_after() {
+        Some(dt) => dt,
+        None => {
+            eprintln!("Error: depart_after is required (ISO string or depart_after_ts timestamp)");
+            std::process::exit(1);
+        }
+    };
+
+    let depart_before = match request.get_depart_before() {
+        Some(dt) => dt,
+        None => {
+            eprintln!("Error: depart_before is required (ISO string or depart_before_ts timestamp)");
+            std::process::exit(1);
+        }
+    };
+
+    // Open timetable
+    let mut timetable = match MmapTimetable::open(&base_path) {
+        Ok(tt) => tt,
+        Err(e) => {
+            eprintln!("Error opening timetable at {:?}: {}", base_path, e);
+            std::process::exit(1);
+        }
+    };
+
+    // Prefetch all mmap data into memory
+    timetable.prefetch();
+
+    // Build router
+    let router = match Router::new(timetable, valhalla_tile_path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("Error building router: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    let from = LatLng::from_degrees(request.from.lat, request.from.lon);
+    let to = LatLng::from_degrees(request.to.lat, request.to.lon);
+    let max_transfers = usize::min(5, request.max_transfers.0);
+
+    eprintln!("Searching from {:?} to {:?}", depart_after, depart_before);
+
+    // Execute query using tokio runtime
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let start = std::time::Instant::now();
+    let response = rt.block_on(router.route_profile(
+        Time::from_epoch_seconds(depart_after.unix_timestamp() as u32),
+        Time::from_epoch_seconds(depart_before.unix_timestamp() as u32),
+        from,
+        to,
+        Some(1500f64),
+        Some(1000),
+        Some(max_transfers),
+    ));
+    let duration = start.elapsed();
+
+    eprintln!("Profile query completed in {:?}", duration);
+    eprintln!("Found {} Pareto-optimal itineraries", response.itineraries.len());
 
     // Print response as JSON
     match serde_json::to_string_pretty(&response) {

@@ -130,21 +130,43 @@ pub struct SolariProfileRequest {
     pub to: LatLng,
 
     /// Start of departure time window (earliest allowed departure).
+    /// Can be ISO 8601 string or Unix timestamp in milliseconds.
+    #[serde(default)]
+    pub depart_after: Option<Iso8601DateTime>,
+    /// Alternative: Unix timestamp in milliseconds
     #[serde(
-        serialize_with = "time::serde::timestamp::milliseconds::serialize",
-        deserialize_with = "time::serde::timestamp::milliseconds::deserialize"
+        default,
+        serialize_with = "time::serde::timestamp::milliseconds::option::serialize",
+        deserialize_with = "time::serde::timestamp::milliseconds::option::deserialize"
     )]
-    pub depart_after: OffsetDateTime,
+    pub depart_after_ts: Option<OffsetDateTime>,
 
     /// End of departure time window (latest allowed departure).
+    /// Can be ISO 8601 string or Unix timestamp in milliseconds.
+    #[serde(default)]
+    pub depart_before: Option<Iso8601DateTime>,
+    /// Alternative: Unix timestamp in milliseconds
     #[serde(
-        serialize_with = "time::serde::timestamp::milliseconds::serialize",
-        deserialize_with = "time::serde::timestamp::milliseconds::deserialize"
+        default,
+        serialize_with = "time::serde::timestamp::milliseconds::option::serialize",
+        deserialize_with = "time::serde::timestamp::milliseconds::option::deserialize"
     )]
-    pub depart_before: OffsetDateTime,
+    pub depart_before_ts: Option<OffsetDateTime>,
 
     #[serde(default)]
     pub transfer_mode: TransferMode,
     #[serde(default)]
     pub max_transfers: TransferQuantity,
+}
+
+impl SolariProfileRequest {
+    /// Get the start of departure window, preferring ISO string over timestamp
+    pub fn get_depart_after(&self) -> Option<OffsetDateTime> {
+        self.depart_after.as_ref().map(|iso| iso.0).or(self.depart_after_ts)
+    }
+
+    /// Get the end of departure window, preferring ISO string over timestamp
+    pub fn get_depart_before(&self) -> Option<OffsetDateTime> {
+        self.depart_before.as_ref().map(|iso| iso.0).or(self.depart_before_ts)
+    }
 }

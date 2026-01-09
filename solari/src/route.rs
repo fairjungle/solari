@@ -438,8 +438,8 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
         context: &ProfileRouterContext<'a, T>,
         result: &ProfileResult,
         _target_costs: &[(usize, u32)],
-        start_location: LatLng,
-        target_location: LatLng,
+        _start_location: LatLng,
+        _target_location: LatLng,
     ) -> Option<SolariItinerary> {
         let step_log = context.step_log();
         let mut legs: Vec<SolariLeg> = Vec::new();
@@ -538,27 +538,26 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
             return None;
         }
 
-        let duration_seconds = (result.arrival_time.epoch_seconds() - result.departure_time.epoch_seconds()) as i64;
+        // Use station-to-station times (like Standard RAPTOR)
+        // Get the first leg's start time and location
+        let (first_start_time, first_start_location) = match &legs[0] {
+            SolariLeg::Transit { start_time, start_location, .. } => (start_time.clone(), start_location.clone()),
+            SolariLeg::Transfer { start_time, start_location, .. } => (start_time.clone(), start_location.clone()),
+        };
+
+        // Get the last leg's end time and location
+        let (last_end_time, last_end_location) = match &legs[legs.len() - 1] {
+            SolariLeg::Transit { end_time, end_location, .. } => (end_time.clone(), end_location.clone()),
+            SolariLeg::Transfer { end_time, end_location, .. } => (end_time.clone(), end_location.clone()),
+        };
+
+        let duration_seconds = last_end_time.0.unix_timestamp() - first_start_time.0.unix_timestamp();
 
         Some(SolariItinerary {
-            start_location: crate::api::LatLng {
-                lat: start_location.lat.deg(),
-                lon: start_location.lng.deg(),
-                stop: None,
-            },
-            end_location: crate::api::LatLng {
-                lat: target_location.lat.deg(),
-                lon: target_location.lng.deg(),
-                stop: None,
-            },
-            start_time: crate::api::DateTime(OffsetDateTime::from_unix_timestamp(
-                result.departure_time.epoch_seconds() as i64,
-            )
-            .expect("Invalid Unix timestamp")),
-            end_time: crate::api::DateTime(OffsetDateTime::from_unix_timestamp(
-                result.arrival_time.epoch_seconds() as i64,
-            )
-            .expect("Invalid Unix timestamp")),
+            start_location: first_start_location,
+            end_location: last_end_location,
+            start_time: first_start_time,
+            end_time: last_end_time,
             duration_seconds,
             legs,
         })

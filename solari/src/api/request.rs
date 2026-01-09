@@ -31,6 +31,70 @@ impl serde::Serialize for Iso8601DateTime {
     }
 }
 
+/// Flexible datetime that can be deserialized from either:
+/// - An integer (Unix timestamp in milliseconds)
+/// - A string (ISO 8601 / RFC 3339 format)
+#[derive(Debug, Clone)]
+pub struct FlexibleDateTime(pub OffsetDateTime);
+
+impl<'de> serde::Deserialize<'de> for FlexibleDateTime {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        use serde::de::{self, Visitor};
+
+        struct FlexibleDateTimeVisitor;
+
+        impl<'de> Visitor<'de> for FlexibleDateTimeVisitor {
+            type Value = FlexibleDateTime;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an integer (milliseconds timestamp) or a string (ISO 8601)")
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                // Interpret as milliseconds timestamp
+                let seconds = v / 1000;
+                OffsetDateTime::from_unix_timestamp(seconds)
+                    .map(FlexibleDateTime)
+                    .map_err(|e| de::Error::custom(format!("invalid timestamp {}: {}", v, e)))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                self.visit_i64(v as i64)
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                OffsetDateTime::parse(v, &Rfc3339)
+                    .map(FlexibleDateTime)
+                    .map_err(|e| de::Error::custom(format!("invalid ISO 8601 datetime '{}': {}", v, e)))
+            }
+        }
+
+        deserializer.deserialize_any(FlexibleDateTimeVisitor)
+    }
+}
+
+impl serde::Serialize for FlexibleDateTime {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        // Serialize as timestamp milliseconds for consistency
+        serializer.serialize_i64(self.0.unix_timestamp() * 1000)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub enum TransferMode {
     #[serde(rename = "walking")]
@@ -130,28 +194,16 @@ pub struct SolariProfileRequest {
     pub to: LatLng,
 
     /// Start of departure time window (earliest allowed departure).
-    /// Can be ISO 8601 string or Unix timestamp in milliseconds.
+    /// Accepts either Unix timestamp in milliseconds (e.g., 1767977040000)
+    /// or ISO 8601 string (e.g., "2026-01-09T09:00:00+01:00").
     #[serde(default)]
-    pub depart_after: Option<Iso8601DateTime>,
-    /// Alternative: Unix timestamp in milliseconds
-    #[serde(
-        default,
-        serialize_with = "time::serde::timestamp::milliseconds::option::serialize",
-        deserialize_with = "time::serde::timestamp::milliseconds::option::deserialize"
-    )]
-    pub depart_after_ts: Option<OffsetDateTime>,
+    pub depart_after: Option<FlexibleDateTime>,
 
     /// End of departure time window (latest allowed departure).
-    /// Can be ISO 8601 string or Unix timestamp in milliseconds.
+    /// Accepts either Unix timestamp in milliseconds (e.g., 1767991440000)
+    /// or ISO 8601 string (e.g., "2026-01-09T13:00:00+01:00").
     #[serde(default)]
-    pub depart_before: Option<Iso8601DateTime>,
-    /// Alternative: Unix timestamp in milliseconds
-    #[serde(
-        default,
-        serialize_with = "time::serde::timestamp::milliseconds::option::serialize",
-        deserialize_with = "time::serde::timestamp::milliseconds::option::deserialize"
-    )]
-    pub depart_before_ts: Option<OffsetDateTime>,
+    pub depart_before: Option<FlexibleDateTime>,
 
     #[serde(default)]
     pub transfer_mode: TransferMode,
@@ -160,13 +212,13 @@ pub struct SolariProfileRequest {
 }
 
 impl SolariProfileRequest {
-    /// Get the start of departure window, preferring ISO string over timestamp
+    /// Get the start of departure window
     pub fn get_depart_after(&self) -> Option<OffsetDateTime> {
-        self.depart_after.as_ref().map(|iso| iso.0).or(self.depart_after_ts)
+        self.depart_after.as_ref().map(|dt| dt.0)
     }
 
-    /// Get the end of departure window, preferring ISO string over timestamp
+    /// Get the end of departure window
     pub fn get_depart_before(&self) -> Option<OffsetDateTime> {
-        self.depart_before.as_ref().map(|iso| iso.0).or(self.depart_before_ts)
+        self.depart_before.as_ref().map(|dt| dt.0)
     }
 }

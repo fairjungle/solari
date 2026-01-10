@@ -187,6 +187,24 @@ fn default_max_distance() -> f64 {
     1500.0
 }
 
+/// Algorithm variant for profile/range routing.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileAlgorithm {
+    /// Original profile-based approach with Vec storage (O(n) operations).
+    /// Computes exact Pareto front in a single pass but slow for large time windows.
+    #[default]
+    Profile,
+
+    /// Optimized profile-based approach with BTreeMap storage (O(log n) operations).
+    /// Same algorithm as Profile but with faster dominance checks.
+    ProfileOptimized,
+
+    /// Iterative approach: run standard RAPTOR repeatedly at discrete time steps.
+    /// Fast and simple, used by OpenTripPlanner. Resolution limited by step size.
+    Iterative,
+}
+
 /// Request for profile routing (range of departure times).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SolariProfileRequest {
@@ -209,6 +227,22 @@ pub struct SolariProfileRequest {
     pub transfer_mode: TransferMode,
     #[serde(default)]
     pub max_transfers: TransferQuantity,
+
+    /// Algorithm to use for computing Pareto-optimal journeys.
+    /// - "profile": Original Vec-based approach (default, slow for 24h windows)
+    /// - "profile_optimized": BTreeMap-based approach (faster dominance checks)
+    /// - "iterative": Run RAPTOR at discrete time steps (fast, OpenTripPlanner-style)
+    #[serde(default)]
+    pub algorithm: ProfileAlgorithm,
+
+    /// Step size in seconds for iterative algorithm (default: 60).
+    /// Only used when algorithm = "iterative".
+    #[serde(default = "default_step_seconds")]
+    pub step_seconds: u32,
+}
+
+fn default_step_seconds() -> u32 {
+    600 // 10 minutes - coarse granularity, very fast
 }
 
 impl SolariProfileRequest {

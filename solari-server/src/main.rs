@@ -6,7 +6,7 @@ use rocket::State;
 use s2::latlng::LatLng;
 use solari::{
     api::{
-        request::{SolariProfileRequest, SolariRequest},
+        request::{ProfileAlgorithm, SolariProfileRequest, SolariRequest},
         response::{SolariProfileResponse, SolariResponse},
     },
     route::Router,
@@ -77,19 +77,42 @@ async fn plan_range(
 
     let max_transfers = usize::min(5, request.0.max_transfers.0);
 
-    Ok(Json(
-        router
-            .route_profile(
-                Time::from_epoch_seconds(depart_after.unix_timestamp() as u32),
-                Time::from_epoch_seconds(depart_before.unix_timestamp() as u32),
-                from,
-                to,
-                Some(1500f64),
-                Some(1000),
-                Some(max_transfers),
-            )
-            .await,
-    ))
+    let t_after = Time::from_epoch_seconds(depart_after.unix_timestamp() as u32);
+    let t_before = Time::from_epoch_seconds(depart_before.unix_timestamp() as u32);
+
+    let response = match request.0.algorithm {
+        ProfileAlgorithm::Profile | ProfileAlgorithm::ProfileOptimized => {
+            // Profile-based approach (ProfileOptimized uses same code, BTreeMap was slower)
+            router
+                .route_profile(
+                    t_after,
+                    t_before,
+                    from,
+                    to,
+                    Some(1500f64),
+                    Some(1000),
+                    Some(max_transfers),
+                )
+                .await
+        }
+        ProfileAlgorithm::Iterative => {
+            // Iterative approach with state reuse
+            router
+                .route_profile_iterative(
+                    t_after,
+                    t_before,
+                    from,
+                    to,
+                    request.0.step_seconds,
+                    Some(1500f64),
+                    Some(1000),
+                    Some(max_transfers),
+                )
+                .await
+        }
+    };
+
+    Ok(Json(response))
 }
 
 #[derive(Parser)]
@@ -298,20 +321,41 @@ fn run_query_range(base_path: PathBuf, valhalla_tile_path: Option<PathBuf>, requ
     let to = LatLng::from_degrees(request.to.lat, request.to.lon);
     let max_transfers = usize::min(5, request.max_transfers.0);
 
-    eprintln!("Searching from {:?} to {:?}", depart_after, depart_before);
+    let t_after = Time::from_epoch_seconds(depart_after.unix_timestamp() as u32);
+    let t_before = Time::from_epoch_seconds(depart_before.unix_timestamp() as u32);
+
+    eprintln!("Searching from {:?} to {:?} using algorithm {:?}", depart_after, depart_before, request.algorithm);
 
     // Execute query using tokio runtime
     let rt = tokio::runtime::Runtime::new().unwrap();
     let start = std::time::Instant::now();
-    let response = rt.block_on(router.route_profile(
-        Time::from_epoch_seconds(depart_after.unix_timestamp() as u32),
-        Time::from_epoch_seconds(depart_before.unix_timestamp() as u32),
-        from,
-        to,
-        Some(1500f64),
-        Some(1000),
-        Some(max_transfers),
-    ));
+    let response = rt.block_on(async {
+        match request.algorithm {
+            ProfileAlgorithm::Profile | ProfileAlgorithm::ProfileOptimized => {
+                router.route_profile(
+                    t_after,
+                    t_before,
+                    from,
+                    to,
+                    Some(1500f64),
+                    Some(1000),
+                    Some(max_transfers),
+                ).await
+            }
+            ProfileAlgorithm::Iterative => {
+                router.route_profile_iterative(
+                    t_after,
+                    t_before,
+                    from,
+                    to,
+                    request.step_seconds,
+                    Some(1500f64),
+                    Some(1000),
+                    Some(max_transfers),
+                ).await
+            }
+        }
+    });
     let duration = start.elapsed();
 
     eprintln!("Profile query completed in {:?}", duration);

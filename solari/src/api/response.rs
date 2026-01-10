@@ -92,6 +92,41 @@ pub struct SolariResponse {
     pub stats: Option<SearchStats>,
 }
 
+/// Statistics for a single Range RAPTOR iteration.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct RangeIterationStats {
+    /// Iteration number (1-indexed).
+    pub iteration: u32,
+    /// Departure time being processed (epoch seconds).
+    pub departure_epoch: u64,
+    /// Number of nodes (stops) updated in this iteration.
+    pub nodes_updated: usize,
+    /// Whether a new Pareto-optimal journey was found in this iteration.
+    pub found_journey: bool,
+    /// Duration of this iteration in microseconds.
+    pub duration_us: u64,
+}
+
+/// Statistics for Range RAPTOR search.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct RangeRaptorStats {
+    /// Total number of iterations.
+    pub total_iterations: u32,
+    /// Number of iterations that were skipped (no origin improved).
+    pub skipped_iterations: u32,
+    /// Number of iterations that did work.
+    pub work_iterations: u32,
+    /// Total nodes traversed across all iterations.
+    pub total_nodes: usize,
+    /// Average nodes per work iteration.
+    pub avg_nodes_per_iteration: f64,
+    /// Total duration in microseconds.
+    pub total_duration_us: u64,
+    /// Per-iteration statistics (only first N iterations to avoid huge payloads).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iterations: Option<Vec<RangeIterationStats>>,
+}
+
 /// Response for profile routing (range of departure times).
 /// Returns all Pareto-optimal journeys across the time range.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -100,4 +135,7 @@ pub struct SolariProfileResponse {
     /// All Pareto-optimal itineraries in the departure time range.
     /// Sorted by departure time (descending) then arrival time (ascending).
     pub itineraries: Vec<SolariItinerary>,
+    /// Optional search statistics.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stats: Option<RangeRaptorStats>,
 }

@@ -212,6 +212,8 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
                 best_times_per_round: Vec::new(),
                 marked_stops: Vec::new(),
                 marked_routes: Vec::new(),
+                marked_route_ids: Vec::new(),
+                marked_stop_ids: Vec::new(),
                 timetable: &self.timetable,
                 targets: target_costs.clone(),
                 max_steps,
@@ -503,6 +505,8 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
             best_times_per_round: Vec::new(),
             marked_stops: Vec::new(),
             marked_routes: Vec::new(),
+            marked_route_ids: Vec::new(),
+            marked_stop_ids: Vec::new(),
             timetable: &self.timetable,
             targets: target_costs.clone(),
             max_steps,
@@ -1467,6 +1471,12 @@ pub struct RouterContext<'a, T: Timetable<'a>> {
     best_times_per_round: Vec<Vec<Option<InternalItinerary>>>,
     marked_stops: Vec<Vec<StopMark>>,
     marked_routes: Vec<RefCell<Vec<TripStopTime>>>,
+    /// Track which routes were marked in each round (for selective reset optimization).
+    /// Instead of resetting all 60k+ routes, we only reset the ones that were actually marked.
+    marked_route_ids: Vec<RefCell<Vec<usize>>>,
+    /// Track which stops were marked in each round (for selective iteration optimization).
+    /// Instead of iterating all 44k+ stops, we only process the ones that were actually marked.
+    marked_stop_ids: Vec<RefCell<Vec<usize>>>,
     timetable: &'a T,
     targets: Vec<(usize, u32)>,
     max_steps: Option<usize>,
@@ -1563,11 +1573,18 @@ where
 
     /// Clear all stop marks for the next Range RAPTOR iteration.
     /// This preserves the labels (best_times_per_round) but resets which stops are marked.
+    /// Optimization: only reset stops that were actually marked (O(marked) instead of O(44k × rounds))
     fn clear_marks(&mut self) {
-        for round_marks in &mut self.marked_stops {
-            for mark in round_marks.iter_mut() {
-                *mark = StopMark::Unmarked;
+        // Reset only stops that were marked
+        for round in 0..self.marked_stop_ids.len() {
+            let ids = self.marked_stop_ids[round].borrow();
+            for &stop_id in ids.iter() {
+                self.marked_stops[round][stop_id] = StopMark::Unmarked;
             }
+        }
+        // Clear the ID lists for fresh tracking
+        for round in 0..self.marked_stop_ids.len() {
+            self.marked_stop_ids[round].borrow_mut().clear();
         }
     }
 
@@ -1653,7 +1670,14 @@ where
                 }
             }
             if marked {
+                // Track if this stop was previously unmarked (for selective iteration optimization)
+                let was_unmarked = self.marked_stops[round as usize][stop.id()] == StopMark::Unmarked;
                 self.marked_stops[round as usize][stop.id()] = StopMark::Marked;
+
+                // Add to marked_stop_ids if newly marked (avoid duplicates)
+                if was_unmarked {
+                    self.marked_stop_ids[round as usize].borrow_mut().push(stop.id());
+                }
 
                 // Update best_target_arrival if this stop is a target
                 if self.targets.iter().any(|(id, _)| *id == stop.id()) {
@@ -1679,6 +1703,8 @@ where
             TripStopTime::marked();
             self.timetable.routes().len()
         ]));
+        self.marked_route_ids.push(RefCell::new(Vec::with_capacity(1000)));
+        self.marked_stop_ids.push(RefCell::new(Vec::with_capacity(1000)));
 
         let start_costs: HashMap<usize, u32> = starts
             .iter()
@@ -1746,36 +1772,48 @@ where
                     TripStopTime::marked();
                     self.timetable.routes().len()
                 ]));
+                self.marked_route_ids.push(RefCell::new(Vec::with_capacity(1000)));
+                self.marked_stop_ids.push(RefCell::new(Vec::with_capacity(1000)));
             }
         }
         let init_us = init_start.elapsed().as_micros() as u64;
 
         // === RESET ROUTES PHASE ===
+        // Only reset routes that were marked in the previous use of this round.
+        // This is O(marked_routes) instead of O(all_routes) - typically 10-100 vs 60k.
         let reset_routes_start = Instant::now();
         {
+            let marked_ids = self.marked_route_ids[round as usize].borrow();
             let mut new_marked_routes = self.marked_routes[round as usize].borrow_mut();
-            for val in &mut (*new_marked_routes) {
-                *val = TripStopTime::marked();
+            for &route_id in marked_ids.iter() {
+                new_marked_routes[route_id] = TripStopTime::marked();
             }
         }
+        // Clear the list for fresh marking in this round
+        self.marked_route_ids[round as usize].borrow_mut().clear();
         let reset_routes_us = reset_routes_start.elapsed().as_micros() as u64;
 
         // === MARK ROUTES PHASE ===
+        // Optimization: iterate only stops that were marked in previous round (O(marked) instead of O(44k))
         let mark_routes_start = Instant::now();
         let mut total_routes_checked = 0usize;
         let mut total_trips_examined = 0usize;
         {
             let mut new_marked_routes = self.marked_routes[round as usize].borrow_mut();
-            for (stop_id, stop_marked) in
-                self.marked_stops[round as usize - 1].iter_mut().enumerate()
-            {
-                if *stop_marked != StopMark::Marked {
+            let mut marked_route_ids_for_round = self.marked_route_ids[round as usize].borrow_mut();
+            let prev_marked_stop_ids = self.marked_stop_ids[round as usize - 1].borrow();
+
+            for &stop_id in prev_marked_stop_ids.iter() {
+                // Only process stops that are still Marked (not already processed)
+                if self.marked_stops[round as usize - 1][stop_id] != StopMark::Marked {
                     continue;
                 }
-                *stop_marked = StopMark::MarkedForTransfersOnly;
+                self.marked_stops[round as usize - 1][stop_id] = StopMark::MarkedForTransfersOnly;
+
                 let (routes_checked, trips_examined) = Self::explore_routes_for_marked_stop(
                     self.timetable,
                     &mut *new_marked_routes,
+                    &mut *marked_route_ids_for_round,
                     self.timetable.stop(stop_id),
                     &self.best_times_per_round[round as usize - 1][stop_id]
                         .as_ref()
@@ -1792,20 +1830,21 @@ where
         let scan_routes_start = Instant::now();
         let mut marked_stops_count = 0usize;
         let mut target_pruned_stops = 0usize;
-        {
-            // Only collect routes that are actually marked (not usize::MAX)
-            // This is much faster than cloning all 60k+ routes
-            let mut marked_routes: Vec<(usize, TripStopTime)> = self.marked_routes
-                [round as usize]
-                .borrow()
-                .iter()
-                .enumerate()
-                .filter(|(_, tst)| tst.trip_index != usize::MAX)
-                .map(|(i, tst)| (i, tst.clone()))
-                .collect();
 
-            // Sort the marked routes for deterministic ordering.
-            marked_routes.sort_by_key(|(_, trip_stop_time)| trip_stop_time.route_stop_seq);
+        // Optimization: use marked_route_ids list directly instead of filtering 60k routes
+        // Collect into owned Vec to avoid borrow issues with mutable calls in the loop
+        let mut marked_routes: Vec<(usize, TripStopTime)> = {
+            let route_ids = self.marked_route_ids[round as usize].borrow();
+            let routes_data = self.marked_routes[round as usize].borrow();
+            route_ids
+                .iter()
+                .map(|&id| (id, routes_data[id].clone()))
+                .collect()
+        };
+        // Sort the marked routes for deterministic ordering.
+        marked_routes.sort_by_key(|(_, trip_stop_time)| trip_stop_time.route_stop_seq);
+
+        {
 
             for (route_id, departure) in marked_routes {
                 // Note: routes with trip_index == usize::MAX are already filtered out above
@@ -1920,11 +1959,21 @@ where
         }
 
         // === TRANSFERS PHASE ===
+        // Optimization: iterate only marked stops instead of cloning 44k enums and iterating all
         let transfers_start = Instant::now();
         let mut marked_transfers_count = 0usize;
-        let marked_stops = self.marked_stops[round as usize].clone();
-        for (stop_id, stop_marked) in marked_stops.iter().enumerate() {
-            if *stop_marked == StopMark::Unmarked {
+
+        // Collect marked stop IDs to avoid borrow issues during iteration
+        // (we may mark new stops via maybe_update_arrival_time_and_route)
+        let stops_to_process: Vec<usize> = self.marked_stop_ids[round as usize]
+            .borrow()
+            .iter()
+            .copied()
+            .collect();
+
+        for stop_id in stops_to_process {
+            // Skip if stop was unmarked (shouldn't happen but be safe)
+            if self.marked_stops[round as usize][stop_id] == StopMark::Unmarked {
                 continue;
             }
             let stop = self.timetable.stop(stop_id);
@@ -1995,6 +2044,7 @@ where
     fn explore_routes_for_marked_stop(
         timetable: &'a T,
         marked_routes: &mut [TripStopTime],
+        marked_route_ids: &mut Vec<usize>,
         marked_stop: &Stop,
         not_before: &Time,
     ) -> (usize, usize) {
@@ -2011,8 +2061,10 @@ where
             }
 
             let stop_seq = stop_route.stop_seq();
+            let route_id = route.id();
+            let was_unmarked = marked_routes[route_id].trip_index == usize::MAX;
 
-            if marked_routes[route.id()].trip_index == usize::MAX {
+            if was_unmarked {
                 // Binary search to find first trip departing at or after not_before
                 let result = trips.binary_search_by(|trip| {
                     trips_examined += 1;
@@ -2039,18 +2091,22 @@ where
                     }
 
                     // The clause after the && here is included for determinism.
-                    if trip_stop_time.departure() < marked_routes[route.id()].departure()
-                        || (trip_stop_time.departure() == marked_routes[route.id()].departure()
+                    if trip_stop_time.departure() < marked_routes[route_id].departure()
+                        || (trip_stop_time.departure() == marked_routes[route_id].departure()
                             && trip_stop_time.route_stop_seq
-                                > marked_routes[route.id()].route_stop_seq)
+                                > marked_routes[route_id].route_stop_seq)
                     {
-                        marked_routes[route.id()] = *trip_stop_time;
+                        // Track that we're marking this route (for selective reset)
+                        if was_unmarked {
+                            marked_route_ids.push(route_id);
+                        }
+                        marked_routes[route_id] = *trip_stop_time;
                         break;
                     }
                 }
             } else {
                 // Already have a candidate - search backwards from current best
-                let max_idx = marked_routes[route.id()].trip_index - route.first_route_trip;
+                let max_idx = marked_routes[route_id].trip_index - route.first_route_trip;
                 for trip in trips[0..=max_idx].iter().rev() {
                     trips_examined += 1;
                     let trip_stop_time = &trip.stop_times(timetable)[stop_seq];
@@ -2058,12 +2114,12 @@ where
                         break;
                     }
 
-                    if trip_stop_time.departure() < marked_routes[route.id()].departure()
-                        || (trip_stop_time.departure() == marked_routes[route.id()].departure()
+                    if trip_stop_time.departure() < marked_routes[route_id].departure()
+                        || (trip_stop_time.departure() == marked_routes[route_id].departure()
                             && trip_stop_time.route_stop_seq
-                                > marked_routes[route.id()].route_stop_seq)
+                                > marked_routes[route_id].route_stop_seq)
                     {
-                        marked_routes[route.id()] = *trip_stop_time;
+                        marked_routes[route_id] = *trip_stop_time;
                     }
                 }
             }
@@ -2143,6 +2199,9 @@ where
                 TripStopTime::marked();
                 route_count
             ]));
+            // Pre-allocate with reasonable capacity for typical marking
+            self.marked_route_ids.push(RefCell::new(Vec::with_capacity(1000)));
+            self.marked_stop_ids.push(RefCell::new(Vec::with_capacity(1000)));
         }
     }
 
@@ -2189,7 +2248,13 @@ where
                     last_step: step_idx,
                     departure_time: dep_time.clone(),
                 });
+                // Track if this stop was previously unmarked (for selective iteration optimization)
+                let was_unmarked = self.marked_stops[0][stop.id()] == StopMark::Unmarked;
                 self.marked_stops[0][stop.id()] = StopMark::Marked;
+                // Add to marked_stop_ids if newly marked (avoid duplicates)
+                if was_unmarked {
+                    self.marked_stop_ids[0].borrow_mut().push(stop.id());
+                }
                 any_marked = true;
             }
         }
@@ -2204,9 +2269,8 @@ where
         let mut total_updates = 0usize;
 
         // Check if there are any marked stops in round 0 before starting
-        let mut has_marked_stops = self.marked_stops[0]
-            .iter()
-            .any(|m| *m == StopMark::Marked);
+        // Optimization: use marked_stop_ids instead of iterating all 44k stops
+        let mut has_marked_stops = !self.marked_stop_ids[0].borrow().is_empty();
 
         while has_marked_stops {
             if let Some(max_steps) = self.max_steps {

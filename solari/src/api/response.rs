@@ -101,6 +101,8 @@ pub struct RangeIterationStats {
     pub departure_epoch: u64,
     /// Number of nodes (stops) updated in this iteration.
     pub nodes_updated: usize,
+    /// Number of RAPTOR rounds completed in this iteration.
+    pub rounds_completed: u32,
     /// Whether a new Pareto-optimal journey was found in this iteration.
     pub found_journey: bool,
     /// Duration of this iteration in microseconds.

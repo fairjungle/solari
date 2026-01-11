@@ -546,6 +546,19 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
         let mut current_dep_time = depart_before.epoch_seconds();
         let t_start = depart_after.epoch_seconds();
 
+        // Pre-compute walk costs to each origin stop for event-driven iteration
+        // We need this because the previous_trip_departures cache stores trip departure
+        // times at stops, but we need dep_time such that arrival_at_stop <= previous_dep
+        let walk_costs: std::collections::HashMap<usize, u32> = start_stops
+            .iter()
+            .map(|s| {
+                let cost = (FAKE_WALK_SPEED_SECONDS_PER_METER
+                    * s.location().distance(&start_location).rad()
+                    * EARTH_RADIUS_APPROX) as u32;
+                (s.id(), cost)
+            })
+            .collect();
+
         while current_dep_time >= t_start {
             let iteration_start = Instant::now();
             let dep_time = Time::from_epoch_seconds(current_dep_time);
@@ -555,28 +568,30 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
             // This only marks stops where the new arrival time improves
             let any_marked = context.mark_origins_for_departure(dep_time.clone(), start_location, &start_stops);
 
+            // With event-driven iterations, we should always have work to do
+            // (we only jump to times where a trip changes)
+            // The first iteration populates the cache, subsequent ones should always have marked origins
             if !any_marked && iteration_count > 1 {
-                // No origin improved - skip this iteration entirely
-                // Step back in time
-                if current_dep_time < step_seconds {
-                    break;
-                }
-                current_dep_time -= step_seconds;
-                continue;
+                // This shouldn't happen with event-driven - log for debugging
+                trace!(
+                    "Range RAPTOR: no origins marked at iteration {} (dep={})",
+                    iteration_count, current_dep_time
+                );
             }
 
             work_iterations += 1;
 
             // Run incremental RAPTOR (only processes marked stops)
-            let nodes_updated = context.route_incremental().await;
+            let (nodes_updated, rounds_completed) = context.route_incremental().await;
             total_nodes_traversed += nodes_updated;
 
             // Log iteration stats
             trace!(
-                "Range RAPTOR iteration {}: dep={}, nodes_updated={}",
+                "Range RAPTOR iteration {}: dep={}, nodes_updated={}, rounds={}",
                 iteration_count,
                 dep_time.epoch_seconds(),
-                nodes_updated
+                nodes_updated,
+                rounds_completed
             );
 
             // Only check for journeys if we actually updated some nodes
@@ -596,6 +611,7 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
                 iteration: iteration_count,
                 departure_epoch: current_dep_time as u64,
                 nodes_updated,
+                rounds_completed,
                 found_journey,
                 duration_us: iteration_duration_us,
             });
@@ -651,11 +667,37 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
             // Clear marks for next iteration (but PRESERVE labels!)
             context.clear_marks();
 
-            // Step back in time
-            if current_dep_time < step_seconds {
+            // Event-driven iteration: jump to next time when a trip changes
+            // For each (stop_id, route_id) -> previous_dep in the cache, the next interesting
+            // dep_time is previous_dep - walk_cost[stop_id], because we need:
+            //   arrival_at_stop = dep_time + walk_cost <= previous_dep
+            // We take the max of these values (closest time in the past)
+            // Only consider routes from origin stops (those in walk_costs)
+            // The cache contains all routes from all explored stops, but we only care
+            // about when trips change at origin stops (round 1)
+            let next_dep_time = context
+                .previous_trip_departures
+                .iter()
+                .filter_map(|((stop_id, _route_id), &dep)| {
+                    // Only consider origin stops
+                    if let Some(&walk_cost) = walk_costs.get(stop_id) {
+                        if dep > 0 && dep < current_dep_time {
+                            // The next interesting dep_time is when arrival_at_stop <= previous_dep
+                            Some(dep.saturating_sub(walk_cost))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                })
+                .max()
+                .unwrap_or(0);
+
+            if next_dep_time < t_start || next_dep_time == 0 {
                 break;
             }
-            current_dep_time -= step_seconds;
+            current_dep_time = next_dep_time;
         }
 
         let skipped_count = iteration_count - work_iterations;
@@ -2326,8 +2368,8 @@ where
     }
 
     /// Run RAPTOR rounds incrementally, only processing marked stops.
-    /// Returns the number of stops updated.
-    async fn route_incremental(&mut self) -> usize {
+    /// Returns (nodes_updated, rounds_completed).
+    async fn route_incremental(&mut self) -> (usize, u32) {
         let mut round = 1;
         let mut total_updates = 0usize;
 
@@ -2355,6 +2397,7 @@ where
             round += 1;
         }
 
-        total_updates
+        // rounds_completed = round - 1 (since we increment before checking)
+        (total_updates, (round - 1) as u32)
     }
 }

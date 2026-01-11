@@ -231,6 +231,7 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
                 best_target_arrival: None,
                 warm_best_times: None,
                 current_query_departure: current_start_time,
+                previous_trip_departures: std::collections::HashMap::new(),
             };
             // Skip walk cost after first iteration - we assume user is already at a station
             let skip_walk_cost = iteration > 0;
@@ -524,6 +525,7 @@ impl<'a, T: Timetable<'a>> Router<'a, T> {
             best_target_arrival: None,
             warm_best_times: None, // Not needed - we preserve labels directly
             current_query_departure: depart_before.clone(),
+            previous_trip_departures: std::collections::HashMap::new(),
         };
 
         // Pre-allocate all rounds
@@ -1492,6 +1494,11 @@ pub struct RouterContext<'a, T: Timetable<'a>> {
     /// The current query departure time (for Range RAPTOR).
     /// This is the time the user wants to depart, used to track which departure time found each journey.
     current_query_departure: Time,
+    /// Cache for Range RAPTOR optimization: stores the departure time of the trip
+    /// BEFORE the currently marked trip for each (stop_id, route_id).
+    /// If new not_before > previous_departure, the same trip is still valid,
+    /// so we skip the route entirely (arrivals would be identical).
+    previous_trip_departures: std::collections::HashMap<(usize, usize), u32>,
 }
 
 /// Statistics from a RAPTOR routing execution.
@@ -1798,6 +1805,7 @@ where
         let mark_routes_start = Instant::now();
         let mut total_routes_checked = 0usize;
         let mut total_trips_examined = 0usize;
+        let mut total_cache_hits = 0usize;
         {
             let mut new_marked_routes = self.marked_routes[round as usize].borrow_mut();
             let mut marked_route_ids_for_round = self.marked_route_ids[round as usize].borrow_mut();
@@ -1810,18 +1818,36 @@ where
                 }
                 self.marked_stops[round as usize - 1][stop_id] = StopMark::MarkedForTransfersOnly;
 
-                let (routes_checked, trips_examined) = Self::explore_routes_for_marked_stop(
-                    self.timetable,
-                    &mut *new_marked_routes,
-                    &mut *marked_route_ids_for_round,
-                    self.timetable.stop(stop_id),
-                    &self.best_times_per_round[round as usize - 1][stop_id]
-                        .as_ref()
-                        .unwrap()
-                        .final_time,
-                );
+                // Range RAPTOR optimization: use cache for round 1 (origin stops)
+                // to skip routes where the same trip is still valid (no earlier departure)
+                let (routes_checked, trips_examined, cache_hits) = if round == 1 {
+                    Self::explore_routes_for_marked_stop(
+                        self.timetable,
+                        &mut *new_marked_routes,
+                        &mut *marked_route_ids_for_round,
+                        self.timetable.stop(stop_id),
+                        &self.best_times_per_round[round as usize - 1][stop_id]
+                            .as_ref()
+                            .unwrap()
+                            .final_time,
+                        Some(&mut self.previous_trip_departures),
+                    )
+                } else {
+                    Self::explore_routes_for_marked_stop(
+                        self.timetable,
+                        &mut *new_marked_routes,
+                        &mut *marked_route_ids_for_round,
+                        self.timetable.stop(stop_id),
+                        &self.best_times_per_round[round as usize - 1][stop_id]
+                            .as_ref()
+                            .unwrap()
+                            .final_time,
+                        None,
+                    )
+                };
                 total_routes_checked += routes_checked;
                 total_trips_examined += trips_examined;
+                total_cache_hits += cache_hits;
             }
         }
         let mark_routes_us = mark_routes_start.elapsed().as_micros() as u64;
@@ -2040,16 +2066,24 @@ where
         }
     }
 
-    /// Returns (routes_checked, trips_examined)
+    /// Returns (routes_checked, trips_examined, cache_hits)
+    ///
+    /// Range RAPTOR optimization: The `previous_departures` cache stores the departure time
+    /// of the trip BEFORE the currently marked trip for each (stop_id, route_id).
+    /// If not_before > previous_departure, the same trip is still the first valid one,
+    /// so we skip this route entirely (arrivals would be identical to previous iteration).
     fn explore_routes_for_marked_stop(
         timetable: &'a T,
         marked_routes: &mut [TripStopTime],
         marked_route_ids: &mut Vec<usize>,
         marked_stop: &Stop,
         not_before: &Time,
-    ) -> (usize, usize) {
+        mut previous_departures: Option<&mut std::collections::HashMap<(usize, usize), u32>>,
+    ) -> (usize, usize, usize) {
         let mut routes_checked = 0usize;
         let mut trips_examined = 0usize;
+        let mut cache_hits = 0usize;
+        let stop_id = marked_stop.id();
 
         for stop_route in marked_stop.stop_routes(timetable) {
             let route = stop_route.route(timetable);
@@ -2065,6 +2099,22 @@ where
             let was_unmarked = marked_routes[route_id].trip_index == usize::MAX;
 
             if was_unmarked {
+                let cache_key = (stop_id, route_id);
+
+                // Range RAPTOR optimization: check if we can skip this route entirely.
+                // If not_before > previous_trip_departure, the same trip is still the first valid one.
+                // Since it's the same trip as before, arrivals at all stops will be identical,
+                // so there's no point scanning this route - just skip it completely.
+                if let Some(prev_deps) = previous_departures.as_ref() {
+                    if let Some(&prev_dep) = prev_deps.get(&cache_key) {
+                        if not_before.epoch_seconds() > prev_dep {
+                            // Same trip as before - skip this route entirely
+                            cache_hits += 1;
+                            continue;
+                        }
+                    }
+                }
+
                 // Binary search to find first trip departing at or after not_before
                 let result = trips.binary_search_by(|trip| {
                     trips_examined += 1;
@@ -2083,7 +2133,7 @@ where
                 };
 
                 // Check from start_idx onwards for the first valid trip
-                for trip in trips.iter().skip(start_idx) {
+                for (i, trip) in trips.iter().enumerate().skip(start_idx) {
                     trips_examined += 1;
                     let trip_stop_time = &trip.stop_times(timetable)[stop_seq];
                     if trip_stop_time.departure() < *not_before {
@@ -2101,6 +2151,19 @@ where
                             marked_route_ids.push(route_id);
                         }
                         marked_routes[route_id] = *trip_stop_time;
+
+                        // Update caches for Range RAPTOR optimization
+                        if let Some(ref mut prev_deps) = previous_departures {
+                            // Store departure time of the trip BEFORE this one
+                            let prev_dep = if i > 0 {
+                                trips[i - 1].stop_times(timetable)[stop_seq]
+                                    .departure()
+                                    .epoch_seconds()
+                            } else {
+                                0 // No previous trip - use 0 (will never skip)
+                            };
+                            prev_deps.insert(cache_key, prev_dep);
+                        }
                         break;
                     }
                 }
@@ -2124,7 +2187,7 @@ where
                 }
             }
         }
-        (routes_checked, trips_examined)
+        (routes_checked, trips_examined, cache_hits)
     }
 
     pub async fn route(&mut self) -> Vec<RoundStats> {
